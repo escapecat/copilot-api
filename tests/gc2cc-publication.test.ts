@@ -276,6 +276,16 @@ test("only successful original build plus the sole failed publish job is eligibl
   ).toBe(false)
 })
 
+test("an active publication is left alone before any artifact or recovery intent", () => {
+  const f = fixture()
+  f.run.status = "in_progress"
+  expect(reconcilePublication(f.github, f.version)).toBe(
+    "wait-for-active-publication",
+  )
+  expect(f.events).toEqual([])
+  expect(f.issues).toEqual([])
+})
+
 test("same-version recovery durably records intent before retrying only the original failed publish job", () => {
   const f = fixture()
   expect(reconcilePublication(f.github, f.version)).toBe(

@@ -459,6 +459,8 @@ export function reconcilePublication(github: GitHub, version: string): string {
     const runs = github.api(
       `repos/${REPO}/actions/workflows/gc2cc-release.yml/runs?per_page=20`,
     ) as { workflow_runs: Array<Run> }
+    if (runs.workflow_runs.some((run) => run.status !== "completed"))
+      return "wait-for-active-publication"
     let selected:
       | { run: Run; artifact: Artifact; manifest: Publication }
       | undefined
