@@ -3,7 +3,7 @@ import type {
   ResponseInputContent,
   ResponsesPayload,
 } from "~/lib/types/responses"
-import { HTTPError } from "~/lib/error"
+import { HTTPError } from "~/lib/http/error"
 import {
   budgetCopilotResponseImages,
   OMITTED_HISTORY_IMAGE_TEXT,

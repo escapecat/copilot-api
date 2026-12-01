@@ -1,9 +1,9 @@
 # gc2cc historical-image request budget
 
-The maintained `gc2cc/stable` line starts at upstream `v2.3.3`, matching the
-installed proxy. It does not take an unrelated upstream upgrade. Builds have
-their own `-gc2cc.N` version and immutable GitHub release tarballs with SHA-256
-digests; they never publish into the upstream npm namespace.
+The maintained `gc2cc/stable` line tracks reviewed upstream releases (currently
+`v2.10.1`). Builds have their own `-gc2cc.N` version and immutable GitHub
+release tarballs with SHA-256 digests; they never publish into the upstream npm
+namespace.
 
 ## Incident and contract
 

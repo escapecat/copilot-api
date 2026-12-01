@@ -1,38 +1,101 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  mock,
+  spyOn,
+  test,
+} from "bun:test"
 import { Hono, type Context } from "hono"
 
-import type { AnthropicMessagesPayload } from "~/lib/types/anthropic"
+import type {
+  AnthropicMessagesPayload,
+  AnthropicResponse,
+} from "~/lib/types/anthropic"
+import type {
+  ResponsesPayload,
+  ResponsesResult,
+  ResponseStreamEvent,
+} from "~/lib/types/responses"
 import type { CompletionPayloadOptions } from "~/routes/messages/handler"
-import { MESSAGES_TOOL_CALL_TIPS } from "~/routes/responses/messages-translation"
-import type { createResponses as createCopilotResponses } from "~/services/copilot/create-responses"
+import {
+  encodeMessagesCompaction,
+  MESSAGES_TOOL_CALL_TIPS,
+} from "~/routes/responses/messages-translation"
+import { COMPACTION_REPLAY_PROMPT } from "~/routes/responses/messages-translation/constants"
+import {
+  createResponsesWebSocketStreamChunk,
+  type createResponses as createCopilotResponses,
+} from "~/services/copilot/create-responses"
+
+import { createResponsesResult } from "./fixtures/responses"
 
 let responsesApiWebSocketEnabled = true
 
 const createResponses = mock((() =>
   Promise.resolve(streamChunks([]))) as typeof createCopilotResponses)
 
-const createResponsesResult = (model: string) => ({
-  created_at: 0,
-  error: null,
-  id: "resp-test",
-  incomplete_details: null,
-  instructions: null,
-  metadata: null,
-  model,
-  object: "response" as const,
-  output: [],
-  output_text: "",
-  parallel_tool_calls: false,
-  status: "completed",
-  temperature: null,
-  tool_choice: "auto",
-  tools: [],
-  top_p: null,
-  usage: null,
+const createReasoningResult = (
+  model: string,
+  id: string,
+  encryptedContent: string,
+): ResponsesResult => ({
+  ...createResponsesResult(model),
+  output: [
+    {
+      id,
+      type: "reasoning",
+      status: "completed",
+      summary: [],
+      encrypted_content: encryptedContent,
+    },
+    {
+      id: `msg-${id}`,
+      type: "message",
+      role: "assistant",
+      status: "completed",
+      content: [
+        { type: "output_text", text: `Answer from ${model}`, annotations: [] },
+      ],
+    },
+  ],
 })
+
+const getMessageBlocks = (
+  payload: AnthropicMessagesPayload | undefined,
+): Array<Record<string, unknown>> =>
+  payload?.messages.flatMap(
+    (message): Array<Record<string, unknown>> =>
+      Array.isArray(message.content) ?
+        (message.content as unknown as Array<Record<string, unknown>>)
+      : [],
+  ) ?? []
+
+const getThinkingSignatures = (
+  payload: AnthropicMessagesPayload | undefined,
+): Array<unknown> =>
+  getMessageBlocks(payload)
+    .filter((block) => block.type === "thinking")
+    .map((block) => block.signature)
+
+const createMessagesResponse = (
+  content: AnthropicResponse["content"],
+): Response =>
+  Response.json({
+    content,
+    id: "msg-switch",
+    model: "claude-test",
+    role: "assistant",
+    stop_reason: "end_turn",
+    stop_sequence: null,
+    type: "message",
+    usage: { input_tokens: 8, output_tokens: 2 },
+  })
 
 const { state } = await import("~/lib/state")
 const { closeUsageStore } = await import("~/lib/token-usage")
+const { traceIdMiddleware } = await import("~/lib/http/trace")
 const { tokenUsageRoute } = await import("~/routes/token-usage/route")
 const { responsesHandlerDependencies } = await import(
   "~/routes/responses/handler"
@@ -41,7 +104,9 @@ const { responsesMessagesDependencies } = await import(
   "~/routes/responses/messages-handler"
 )
 const { responsesRoutes } = await import("~/routes/responses/route")
-const { responsesUtilsDependencies } = await import("~/routes/responses/utils")
+const { taskTitleDependencies } = await import("~/routes/responses/task-title")
+const { normalizeResponsesReasoningContext, responsesUtilsDependencies } =
+  await import("~/routes/responses/utils")
 const { generateRequestIdFromPayload, getUUID } = await import("~/lib/utils")
 
 const defaultResponsesHandlerDependencies = {
@@ -51,6 +116,7 @@ const defaultResponsesMessagesDependencies = {
   ...responsesMessagesDependencies,
 }
 const defaultResponsesUtilsDependencies = { ...responsesUtilsDependencies }
+const defaultTaskTitleDependencies = { ...taskTitleDependencies }
 
 const DB_PATH_ENV = "COPILOT_API_SQLITE_DB_PATH"
 
@@ -67,6 +133,7 @@ const originalState = {
 
 function createApp(): Hono {
   const app = new Hono()
+  app.use(traceIdMiddleware)
   app.route("/v1/responses", responsesRoutes)
   app.route("/token-usage", tokenUsageRoute)
   return app
@@ -142,6 +209,787 @@ afterEach(async () => {
     defaultResponsesMessagesDependencies,
   )
   Object.assign(responsesUtilsDependencies, defaultResponsesUtilsDependencies)
+  Object.assign(taskTitleDependencies, defaultTaskTitleDependencies)
+})
+
+describe("Responses reasoning summary defaults", () => {
+  for (const [transport, supportedEndpoints] of [
+    ["http", ["/responses"]],
+    ["websocket", ["/responses", "ws:/responses"]],
+  ] as const) {
+    for (const [scenario, reasoning, expectedReasoning] of [
+      [
+        "effort is set",
+        { effort: "high", context: "current_turn" },
+        { effort: "high", context: "current_turn", summary: "auto" },
+      ],
+      [
+        "effort is none",
+        { effort: "none" },
+        { effort: "none", summary: "auto" },
+      ],
+      [
+        "summary is auto",
+        { effort: "high", summary: "auto" },
+        { effort: "high", summary: "auto" },
+      ],
+      [
+        "summary is concise",
+        { effort: "high", summary: "concise" },
+        { effort: "high", summary: "concise" },
+      ],
+      [
+        "summary is detailed",
+        { effort: "high", summary: "detailed" },
+        { effort: "high", summary: "detailed" },
+      ],
+      [
+        "summary is null",
+        { effort: "high", summary: null },
+        { effort: "high", summary: null },
+      ],
+      ["effort is empty", { effort: "" }, { effort: "" }],
+      ["effort is null", { effort: null }, { effort: null }],
+      ["effort is omitted", {}, {}],
+      ["reasoning is null", null, null],
+      ["reasoning is omitted", undefined, undefined],
+    ] as const) {
+      test(`forwards reasoning when ${scenario} over ${transport}`, async () => {
+        state.models!.data[0].supported_endpoints = [...supportedEndpoints]
+        createResponses.mockImplementation((payload) =>
+          Promise.resolve(
+            payload.stream ?
+              streamChunks([])
+            : createResponsesResult(payload.model),
+          ),
+        )
+
+        const response = await createApp().request("/v1/responses", {
+          body: JSON.stringify({
+            input: "hello",
+            model: "gpt-test",
+            reasoning,
+            stream: transport === "websocket",
+          }),
+          headers: { "content-type": "application/json" },
+          method: "POST",
+        })
+        await response.text()
+
+        expect(response.status).toBe(200)
+        expect(createResponses).toHaveBeenCalledTimes(1)
+        expect<unknown>(createResponses.mock.calls[0][0].reasoning).toEqual(
+          expectedReasoning,
+        )
+        expect(createResponses.mock.calls[0][1].transport).toBe(transport)
+      })
+    }
+  }
+})
+
+describe("Responses reasoning context normalization", () => {
+  test.each([
+    "gpt-5.3-codex",
+    "gpt-5.2-codex",
+    "gpt-5-mini",
+    "gpt-5.4-nano",
+    "mai-code-2",
+    "grok-code-fast-1",
+  ])("downgrades all_turns to auto for unsupported model %s", (model) => {
+    const payload: ResponsesPayload = {
+      input: "hello",
+      model,
+      reasoning: {
+        context: "all_turns",
+        effort: "high",
+      },
+    }
+
+    expect(normalizeResponsesReasoningContext(payload)).toEqual({
+      from: "all_turns",
+      to: "auto",
+    })
+    expect(payload.reasoning).toEqual({
+      context: "auto",
+      effort: "high",
+    })
+  })
+
+  test.each([
+    "gpt-5.4",
+    "gpt-5.4-mini",
+    "gpt-5.5",
+    "gpt-5.6",
+    "gpt-5.6-codex",
+    "gpt-5.6-sol",
+    "gpt-5.7",
+    "gpt-6",
+    "gpt-6-luna",
+    "codex-auto-review",
+    "gpt-reserve",
+  ])("preserves all_turns for supported model %s", (model) => {
+    const payload: ResponsesPayload = {
+      input: "hello",
+      model,
+      reasoning: {
+        context: "all_turns",
+        effort: "high",
+      },
+    }
+
+    expect(normalizeResponsesReasoningContext(payload)).toBeUndefined()
+    expect(payload.reasoning).toEqual({
+      context: "all_turns",
+      effort: "high",
+    })
+  })
+
+  test.each<{
+    label: string
+    reasoning: ResponsesPayload["reasoning"]
+  }>([
+    {
+      label: "current_turn",
+      reasoning: { effort: "high", context: "current_turn" },
+    },
+    { label: "auto", reasoning: { effort: "high", context: "auto" } },
+    { label: "null context", reasoning: { effort: "high", context: null } },
+    { label: "omitted context", reasoning: { effort: "high" } },
+    { label: "null reasoning", reasoning: null },
+    { label: "omitted reasoning", reasoning: undefined },
+  ])("leaves $label unchanged on unsupported models", ({ reasoning }) => {
+    const payload: ResponsesPayload = {
+      input: "hello",
+      model: "gpt-5.3-codex",
+      reasoning:
+        reasoning && typeof reasoning === "object" ?
+          { ...reasoning }
+        : reasoning,
+    }
+
+    expect(normalizeResponsesReasoningContext(payload)).toBeUndefined()
+    expect(payload.reasoning).toEqual(reasoning)
+  })
+
+  for (const [transport, supportedEndpoints] of [
+    ["http", ["/responses"]],
+    ["websocket", ["/responses", "ws:/responses"]],
+  ] as const) {
+    test.each([
+      {
+        label: "gpt-5.3-codex downgrades all_turns to auto",
+        requestedModel: "gpt-5.3-codex",
+        mappedModel: "gpt-5.3-codex",
+        endpointModelId: "gpt-5.3-codex",
+        reasoning: { effort: "high", context: "all_turns" },
+        expectedReasoning: { effort: "high", context: "auto", summary: "auto" },
+      },
+      {
+        label:
+          "mapped mai-code-2 -> gpt-5.3-codex downgrades all_turns to auto",
+        requestedModel: "mai-code-2",
+        mappedModel: "gpt-5.3-codex",
+        endpointModelId: "gpt-5.3-codex",
+        reasoning: { effort: "high", context: "all_turns" },
+        expectedReasoning: { effort: "high", context: "auto", summary: "auto" },
+      },
+      {
+        label:
+          "endpoint alias mai-code-2 -> gpt-5.3-codex downgrades all_turns to auto",
+        requestedModel: "mai-code-2",
+        mappedModel: "mai-code-2",
+        endpointModelId: "gpt-5.3-codex",
+        reasoning: { effort: "high", context: "all_turns" },
+        expectedReasoning: { effort: "high", context: "auto", summary: "auto" },
+      },
+      {
+        label:
+          "mapped gpt-5.4 -> gpt-5.3-codex uses final mapped model and downgrades",
+        requestedModel: "gpt-5.4",
+        mappedModel: "gpt-5.3-codex",
+        endpointModelId: "gpt-5.3-codex",
+        reasoning: { effort: "high", context: "all_turns" },
+        expectedReasoning: { effort: "high", context: "auto", summary: "auto" },
+      },
+      {
+        label: "gpt-5.4 preserves all_turns",
+        requestedModel: "gpt-5.4",
+        mappedModel: "gpt-5.4",
+        endpointModelId: "gpt-5.4",
+        reasoning: { effort: "high", context: "all_turns" },
+        expectedReasoning: {
+          effort: "high",
+          context: "all_turns",
+          summary: "auto",
+        },
+      },
+      {
+        label: "gpt-5.4-mini preserves all_turns",
+        requestedModel: "gpt-5.4-mini",
+        mappedModel: "gpt-5.4-mini",
+        endpointModelId: "gpt-5.4-mini",
+        reasoning: { effort: "high", context: "all_turns" },
+        expectedReasoning: {
+          effort: "high",
+          context: "all_turns",
+          summary: "auto",
+        },
+      },
+      {
+        label: "gpt-5.5 preserves all_turns",
+        requestedModel: "gpt-5.5",
+        mappedModel: "gpt-5.5",
+        endpointModelId: "gpt-5.5",
+        reasoning: { effort: "high", context: "all_turns" },
+        expectedReasoning: {
+          effort: "high",
+          context: "all_turns",
+          summary: "auto",
+        },
+      },
+      {
+        label: "gpt-5.6 preserves all_turns",
+        requestedModel: "gpt-5.6",
+        mappedModel: "gpt-5.6",
+        endpointModelId: "gpt-5.6",
+        reasoning: { effort: "high", context: "all_turns" },
+        expectedReasoning: {
+          effort: "high",
+          context: "all_turns",
+          summary: "auto",
+        },
+      },
+      {
+        label: "mapped alias -> gpt-5.6-codex preserves all_turns",
+        requestedModel: "custom-codex",
+        mappedModel: "gpt-5.6-codex",
+        endpointModelId: "gpt-5.6-codex",
+        reasoning: { effort: "high", context: "all_turns" },
+        expectedReasoning: {
+          effort: "high",
+          context: "all_turns",
+          summary: "auto",
+        },
+      },
+      {
+        label: "gpt-6 preserves all_turns",
+        requestedModel: "gpt-6",
+        mappedModel: "gpt-6",
+        endpointModelId: "gpt-6",
+        reasoning: { effort: "high", context: "all_turns" },
+        expectedReasoning: {
+          effort: "high",
+          context: "all_turns",
+          summary: "auto",
+        },
+      },
+      {
+        label: "gpt-5.3-codex preserves current_turn",
+        requestedModel: "gpt-5.3-codex",
+        mappedModel: "gpt-5.3-codex",
+        endpointModelId: "gpt-5.3-codex",
+        reasoning: { effort: "high", context: "current_turn" },
+        expectedReasoning: {
+          effort: "high",
+          context: "current_turn",
+          summary: "auto",
+        },
+      },
+      {
+        label: "gpt-5.3-codex preserves auto",
+        requestedModel: "gpt-5.3-codex",
+        mappedModel: "gpt-5.3-codex",
+        endpointModelId: "gpt-5.3-codex",
+        reasoning: { effort: "high", context: "auto" },
+        expectedReasoning: { effort: "high", context: "auto", summary: "auto" },
+      },
+      {
+        label: "gpt-5.3-codex preserves omitted context",
+        requestedModel: "gpt-5.3-codex",
+        mappedModel: "gpt-5.3-codex",
+        endpointModelId: "gpt-5.3-codex",
+        reasoning: { effort: "high" },
+        expectedReasoning: { effort: "high", summary: "auto" },
+      },
+    ])(`$label over ${transport}`, async (scenario) => {
+      const endpointModel = {
+        capabilities: { limits: { max_prompt_tokens: 128000 } },
+        id: scenario.endpointModelId,
+        supported_endpoints: [...supportedEndpoints],
+      }
+      state.models = {
+        object: "list",
+        data: [endpointModel],
+      } as typeof state.models
+      responsesHandlerDependencies.resolveMappedModel = (model) =>
+        model === scenario.requestedModel ? scenario.mappedModel : model
+      responsesHandlerDependencies.findEndpointModel = (model) =>
+        model === scenario.mappedModel ?
+          (endpointModel as NonNullable<typeof state.models>["data"][number])
+        : undefined
+      createResponses.mockImplementation((payload) =>
+        Promise.resolve(
+          payload.stream ?
+            streamChunks([])
+          : createResponsesResult(payload.model),
+        ),
+      )
+
+      const response = await createApp().request("/v1/responses", {
+        body: JSON.stringify({
+          input: "hello",
+          model: scenario.requestedModel,
+          reasoning: scenario.reasoning,
+          stream: transport === "websocket",
+        }),
+        headers: { "content-type": "application/json" },
+        method: "POST",
+      })
+      await response.text()
+
+      expect(response.status).toBe(200)
+      expect(createResponses).toHaveBeenCalledTimes(1)
+      expect(createResponses.mock.calls[0][0].model).toBe(
+        scenario.endpointModelId,
+      )
+      expect<unknown>(createResponses.mock.calls[0][0].reasoning).toEqual(
+        scenario.expectedReasoning,
+      )
+      expect(createResponses.mock.calls[0][1].transport).toBe(transport)
+    })
+  }
+})
+
+describe("Codex task title model routing on Responses", () => {
+  const taskTitlePrompt =
+    "Generate a concise, single-line task title of at most 36 characters and under five words where possible."
+  const titleInput = [
+    { role: "user", content: [{ type: "input_text", text: taskTitlePrompt }] },
+  ]
+
+  beforeEach(() => {
+    state.models = {
+      object: "list",
+      data: [
+        {
+          capabilities: { limits: { max_prompt_tokens: 128000 } },
+          id: "gpt-test",
+          supported_endpoints: ["/responses"],
+        },
+        {
+          capabilities: { limits: { max_prompt_tokens: 128000 } },
+          id: "gpt-small",
+          supported_endpoints: ["/responses"],
+        },
+      ],
+    } as typeof state.models
+    taskTitleDependencies.getSmallModelForProvider = (provider) =>
+      provider === "copilot" ? "gpt-small" : undefined
+    createResponses.mockImplementation((payload) =>
+      Promise.resolve(createResponsesResult(payload.model)),
+    )
+  })
+
+  for (const [name, input, userAgent, expectedModel] of [
+    ["the final input item matches", titleInput, "codex/1.0", "gpt-small"],
+    [
+      "the penultimate input item matches",
+      [
+        ...titleInput,
+        { role: "user", content: [{ type: "input_text", text: "Continue" }] },
+      ],
+      "codex/1.0",
+      "gpt-small",
+    ],
+    [
+      "only an earlier input item matches",
+      [
+        ...titleInput,
+        { role: "user", content: [{ type: "input_text", text: "Continue" }] },
+        { role: "user", content: [{ type: "input_text", text: "Again" }] },
+      ],
+      "codex/1.0",
+      "gpt-test",
+    ],
+    ["the client is not Codex", titleInput, "other-client/1.0", "gpt-test"],
+  ] as const) {
+    test(`selects ${expectedModel} when ${name}`, async () => {
+      const response = await createApp().request("/v1/responses", {
+        body: JSON.stringify({ model: "gpt-test", input }),
+        headers: {
+          "content-type": "application/json",
+          "user-agent": userAgent,
+        },
+        method: "POST",
+      })
+
+      expect(response.status).toBe(200)
+      expect(createResponses).toHaveBeenCalledTimes(1)
+      expect(createResponses.mock.calls[0]?.[0].model).toBe(expectedModel)
+    })
+  }
+
+  test("keeps the requested model when the Copilot small model is disabled", async () => {
+    taskTitleDependencies.getSmallModelForProvider = () => undefined
+
+    const response = await createApp().request("/v1/responses", {
+      body: JSON.stringify({ model: "gpt-test", input: titleInput }),
+      headers: {
+        "content-type": "application/json",
+        "user-agent": "codex/1.0",
+      },
+      method: "POST",
+    })
+
+    expect(response.status).toBe(200)
+    expect(createResponses.mock.calls[0]?.[0].model).toBe("gpt-test")
+  })
+
+  test("keeps request tools without remapping the configured small model", async () => {
+    taskTitleDependencies.getSmallModelForProvider = () => "gpt-small"
+    responsesHandlerDependencies.resolveMappedModel = (model) =>
+      model === "gpt-small" ? "gpt-test" : model
+    const tools = [
+      {
+        type: "function",
+        name: "list_files",
+        parameters: { type: "object" },
+        strict: false,
+      },
+    ]
+
+    const response = await createApp().request("/v1/responses", {
+      body: JSON.stringify({
+        model: "gpt-test",
+        input: [
+          { role: "developer", type: "additional_tools", tools },
+          ...titleInput,
+        ],
+        tools,
+        tool_choice: "required",
+      }),
+      headers: {
+        "content-type": "application/json",
+        "user-agent": "codex/1.0",
+      },
+      method: "POST",
+    })
+
+    expect(response.status).toBe(200)
+    const forwarded = createResponses.mock.calls[0]?.[0]
+    expect(forwarded.model).toBe("gpt-small")
+    expect(forwarded.tools).toEqual(tools)
+    expect(forwarded.tool_choice).toBe("required")
+    expect(forwarded.input).toEqual([
+      { role: "developer", type: "additional_tools", tools },
+      ...titleInput,
+    ])
+  })
+})
+
+describe("responses injected page context", () => {
+  test.each([false, true])(
+    "accepts page context with stream=%s",
+    async (stream) => {
+      state.models = {
+        object: "list",
+        data: [
+          {
+            capabilities: { limits: { max_prompt_tokens: 128000 } },
+            id: "gemini-test",
+            supported_endpoints: ["/v1/messages"],
+          },
+        ],
+      } as typeof state.models
+      const handleMessages = mock(
+        (_context: Context, _payload: AnthropicMessagesPayload) =>
+          Promise.resolve(
+            createMessagesResponse([{ type: "text", text: "Hi!" }]),
+          ),
+      )
+      responsesMessagesDependencies.handleCompletionPayload = handleMessages
+
+      const response = await createApp().request("/v1/responses", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "user-agent": "Codex/0.167.0",
+        },
+        body: JSON.stringify({
+          model: "gemini-test",
+          stream,
+          input: [
+            {
+              type: "function_call_output",
+              namespace: "agent",
+              name: "codex_apps_open_page",
+              output: '{"page_id":null}',
+            },
+            {
+              type: "function_call_output",
+              namespace: "agent",
+              name: "codex_apps_selected_page_part_1_of_1",
+              output:
+                'Companion Page snapshot part 1 of 1:\n{"page_id":null,"document_view":null}',
+            },
+            {
+              type: "function_call_output",
+              namespace: "codex_app",
+              name: "send_message_to_thread",
+              output:
+                "<codex_delegation>\n  <source_thread_id>t-1</source_thread_id>\n  <input>hi</input>\n</codex_delegation>",
+            },
+            { type: "message", role: "user", content: "hi" },
+          ],
+        }),
+      })
+
+      expect(response.status).toBe(200)
+      expect(handleMessages).toHaveBeenCalledTimes(1)
+      const forwarded = handleMessages.mock.calls[0]?.[1]
+      expect(forwarded?.stream).toBe(stream)
+      const blocks = getMessageBlocks(forwarded)
+      expect(blocks).toContainEqual({ type: "text", text: '{"page_id":null}' })
+      expect(blocks).toContainEqual({
+        type: "text",
+        text: "codex_app.send_message_to_thread:",
+      })
+      expect(blocks.some((block) => block.type === "tool_result")).toBe(false)
+      if (stream) {
+        const body = await response.text()
+        expect(body).toContain("event: response.completed")
+        expect(body).toContain("Hi!")
+      } else {
+        expect(await response.json()).toMatchObject({
+          status: "completed",
+          output_text: "Hi!",
+        })
+      }
+    },
+  )
+})
+
+describe("Responses Messages compaction replay", () => {
+  test.each([false, true])(
+    "restores handoff text for Copilot with stream=%s",
+    async (stream) => {
+      const summary =
+        "DeepSeek prepared the change; preserve this context for review."
+      const action = { role: "user", content: "Review the next command" }
+      createResponses.mockImplementation((payload) =>
+        Promise.resolve(createResponsesResult(payload.model)),
+      )
+
+      const response = await createApp().request("/v1/responses", {
+        body: JSON.stringify({
+          model: "gpt-test",
+          stream,
+          input: [
+            {
+              type: "compaction",
+              id: "cmp-deepseek",
+              encrypted_content: encodeMessagesCompaction(summary),
+            },
+            action,
+          ],
+        }),
+        headers: { "content-type": "application/json" },
+        method: "POST",
+      })
+
+      expect(response.status).toBe(200)
+      expect(createResponses.mock.calls[0][0].input).toEqual([
+        {
+          type: "message",
+          role: "user",
+          content: `${COMPACTION_REPLAY_PROMPT}${summary}`,
+        },
+        action,
+      ])
+    },
+  )
+})
+
+describe("responses reasoning transport isolation", () => {
+  test("keeps only Messages reasoning when switching to a Messages model", async () => {
+    state.models = {
+      object: "list",
+      data: [
+        {
+          capabilities: { limits: { max_prompt_tokens: 128000 } },
+          id: "claude-test",
+          supported_endpoints: ["/v1/messages"],
+        },
+      ],
+    } as typeof state.models
+    const handleMessages = mock(
+      (_context: Context, _payload: AnthropicMessagesPayload) =>
+        Promise.resolve(
+          createMessagesResponse([{ type: "text", text: "done" }]),
+        ),
+    )
+    responsesMessagesDependencies.handleCompletionPayload = handleMessages
+
+    const response = await createApp().request("/v1/responses", {
+      body: JSON.stringify({
+        model: "claude-test",
+        input: [
+          {
+            id: "rs_native",
+            type: "reasoning",
+            summary: [],
+            encrypted_content: "native-reasoning",
+          },
+          {
+            role: "assistant",
+            type: "message",
+            content: "Visible answer",
+          },
+          {
+            id: "rs_messages__a1",
+            type: "reasoning",
+            summary: [],
+            encrypted_content: "messages-reasoning",
+          },
+          {
+            type: "function_call",
+            call_id: "call-1",
+            name: "read_file",
+            arguments: '{"path":"README.md"}',
+          },
+          {
+            type: "function_call_output",
+            call_id: "call-1",
+            output: "file contents",
+          },
+          { role: "user", type: "message", content: "Continue" },
+        ],
+        tools: [
+          {
+            type: "function",
+            name: "read_file",
+            description: "Read a file",
+            parameters: { type: "object" },
+            strict: false,
+          },
+        ],
+      }),
+      headers: {
+        "content-type": "application/json",
+        "session-id": "switch-session",
+      },
+      method: "POST",
+    })
+
+    expect(response.status).toBe(200)
+    const forwarded = handleMessages.mock.calls[0]?.[1]
+    const blocks = getMessageBlocks(forwarded)
+    expect(getThinkingSignatures(forwarded)).toEqual(["messages-reasoning"])
+    expect(blocks).toContainEqual({ type: "text", text: "Visible answer" })
+    expect(
+      blocks.some(
+        (block) => block.type === "tool_use" && block.id === "call-1",
+      ),
+    ).toBe(true)
+    expect(
+      blocks.some(
+        (block) =>
+          block.type === "tool_result" && block.content === "file contents",
+      ),
+    ).toBe(true)
+  })
+
+  for (const [name, models] of [
+    [
+      "Responses to Messages to Responses",
+      ["gpt-test", "claude-test", "gpt-test"],
+    ],
+    [
+      "Messages to Responses to Messages",
+      ["claude-test", "gpt-test", "claude-test"],
+    ],
+  ] as const) {
+    test(`round-trips retained client history from ${name}`, async () => {
+      state.models = {
+        object: "list",
+        data: [
+          {
+            capabilities: { limits: { max_prompt_tokens: 128000 } },
+            id: "gpt-test",
+            supported_endpoints: ["/responses"],
+          },
+          {
+            capabilities: { limits: { max_prompt_tokens: 128000 } },
+            id: "claude-test",
+            supported_endpoints: ["/v1/messages"],
+          },
+        ],
+      } as typeof state.models
+      createResponses.mockImplementation((payload) =>
+        Promise.resolve(
+          createReasoningResult(payload.model, "rs_native", "native-reasoning"),
+        ),
+      )
+      const handleMessages = mock(
+        (_context: Context, _payload: AnthropicMessagesPayload) =>
+          Promise.resolve(
+            createMessagesResponse([
+              {
+                type: "thinking",
+                thinking: "Messages reasoning",
+                signature: "messages-reasoning",
+              },
+              { type: "text", text: "Answer from claude-test" },
+            ]),
+          ),
+      )
+      responsesMessagesDependencies.handleCompletionPayload = handleMessages
+
+      const history: Array<unknown> = []
+      for (const [index, model] of models.entries()) {
+        history.push({
+          role: "user",
+          type: "message",
+          content: `Turn ${index + 1}`,
+        })
+        const response = await createApp().request("/v1/responses", {
+          body: JSON.stringify({ model, input: history }),
+          headers: {
+            "content-type": "application/json",
+            "session-id": "round-trip-session",
+          },
+          method: "POST",
+        })
+
+        expect(response.status).toBe(200)
+        const result = (await response.json()) as ResponsesResult
+        history.push(...result.output)
+      }
+
+      if (models[0] === "gpt-test") {
+        const replayedInput = createResponses.mock.calls[1]?.[0].input
+        expect(
+          Array.isArray(replayedInput) ?
+            replayedInput
+              .filter((item) => item.type === "reasoning")
+              .map((item) => item.encrypted_content)
+          : [],
+        ).toEqual(["native-reasoning"])
+        expect(
+          getThinkingSignatures(handleMessages.mock.calls[0]?.[1]),
+        ).toEqual([])
+      } else {
+        const switchedInput = createResponses.mock.calls[0]?.[0].input
+        expect(
+          Array.isArray(switchedInput)
+            && switchedInput.some((item) => item.type === "reasoning"),
+        ).toBe(false)
+        expect(
+          getThinkingSignatures(handleMessages.mock.calls[1]?.[1]),
+        ).toEqual(["messages-reasoning"])
+      }
+    })
+  }
 })
 
 describe("responses handler token usage", () => {
@@ -165,6 +1013,24 @@ describe("responses handler token usage", () => {
           preview: false,
           supported_endpoints: ["/v1/messages"],
           vendor: "anthropic",
+          version: "test",
+        },
+        {
+          capabilities: {
+            family: "deepseek",
+            limits: { max_prompt_tokens: 128000 },
+            object: "model_capabilities",
+            supports: { tool_calls: true },
+            tokenizer: "o200k_base",
+            type: "chat",
+          },
+          id: "deepseek-v4.1-flash",
+          model_picker_enabled: true,
+          name: "DeepSeek V4.1 Flash",
+          object: "model",
+          preview: false,
+          supported_endpoints: ["/v1/messages"],
+          vendor: "deepseek",
           version: "test",
         },
       ],
@@ -293,16 +1159,11 @@ describe("responses handler token usage", () => {
     const dispatchOptions = handleMessages.mock.calls[0]?.[2]
     const expectedSessionId = getUUID("root-session")
     expect(dispatchOptions?.sessionId).toBe(expectedSessionId)
-    expect(dispatchOptions?.requestId).toBe(
-      generateRequestIdFromPayload(
-        { messages: payload.input },
-        expectedSessionId,
-      ),
-    )
+    expect(dispatchOptions?.requestId).toBe(getUUID("child-thread_"))
     expect(dispatchOptions?.subagentMarker).toEqual({
       agent_id: "child-thread",
-      agent_type: "collab_spawn",
-      session_id: "child-thread",
+      agent_type: "subagent",
+      session_id: "root-session",
     })
   })
 
@@ -580,6 +1441,18 @@ describe("responses handler token usage", () => {
       },
       method: "POST",
     })
+    const codexDeepSeekResponse = await app.request("/v1/responses", {
+      body: JSON.stringify({
+        model: "deepseek-v4.1-flash",
+        instructions: "Base instructions",
+        input: "hello",
+      }),
+      headers: {
+        "content-type": "application/json",
+        "user-agent": "codex-cli/1.0.0",
+      },
+      method: "POST",
+    })
     const otherResponse = await app.request("/v1/responses", {
       body: JSON.stringify({
         model: "claude-tips",
@@ -591,8 +1464,9 @@ describe("responses handler token usage", () => {
     })
 
     expect(codexResponse.status).toBe(200)
+    expect(codexDeepSeekResponse.status).toBe(200)
     expect(otherResponse.status).toBe(200)
-    expect(handleMessages).toHaveBeenCalledTimes(2)
+    expect(handleMessages).toHaveBeenCalledTimes(3)
     expect(handleMessages.mock.calls[0]?.[1].system).toEqual([
       {
         type: "text",
@@ -601,6 +1475,13 @@ describe("responses handler token usage", () => {
       },
     ])
     expect(handleMessages.mock.calls[1]?.[1].system).toEqual([
+      {
+        type: "text",
+        text: `Base instructions\n\n${MESSAGES_TOOL_CALL_TIPS}`,
+        cache_control: { type: "ephemeral" },
+      },
+    ])
+    expect(handleMessages.mock.calls[2]?.[1].system).toEqual([
       {
         type: "text",
         text: "Base instructions",
@@ -735,6 +1616,39 @@ describe("responses handler token usage", () => {
     expect(createResponses.mock.calls[0][1]?.transport).toBe("http")
   })
 
+  test.each([
+    [true, true, true],
+    [false, true, false],
+    [true, false, false],
+  ])(
+    "enables compaction HTTP fallback with HTTP support %s and final trigger %s",
+    async (supportsHttp, triggerLast, expected) => {
+      const model = state.models?.data[0]
+      if (!model) throw new Error("Missing test model")
+      model.supported_endpoints =
+        supportsHttp ? ["/responses", "ws:/responses"] : ["ws:/responses"]
+      createResponses.mockImplementation((payload) =>
+        Promise.resolve(createResponsesResult(payload.model)),
+      )
+      const trigger = { type: "compaction_trigger" }
+      const message = { role: "user", content: "hello" }
+      const response = await createApp().request("/v1/responses", {
+        body: JSON.stringify({
+          input: triggerLast ? [message, trigger] : [trigger, message],
+          model: "gpt-test",
+        }),
+        headers: { "content-type": "application/json" },
+        method: "POST",
+      })
+
+      expect(response.status).toBe(200)
+      expect(createResponses.mock.calls[0][1]).toMatchObject({
+        allowCompactionHttpFallback: expected,
+        transport: "websocket",
+      })
+    },
+  )
+
   test("keeps HTTP transport when the selected model only supports /responses", async () => {
     createResponses.mockImplementation((payload) =>
       Promise.resolve(createResponsesResult(payload.model)),
@@ -757,202 +1671,132 @@ describe("responses handler token usage", () => {
     expect(createResponses.mock.calls[0][1]?.transport).toBe("http")
   })
 
-  test("normalizes unsupported max reasoning effort to the highest supported level", async () => {
-    state.models = {
-      object: "list",
-      data: [
-        {
-          capabilities: {
-            limits: { max_prompt_tokens: 128000 },
-            supports: {
-              reasoning_effort: ["low", "medium", "high", "xhigh"],
-            },
-          },
-          id: "gpt-capability-test",
-          supported_endpoints: ["/responses"],
-        },
-      ],
-    } as typeof state.models
-    createResponses.mockImplementation((payload) =>
-      Promise.resolve(createResponsesResult(payload.model)),
-    )
+  const reasoningEffortCases: Array<
+    [string, string, Array<string> | undefined, string]
+  > = [
+    ["unsupported max", "max", ["low", "medium", "high", "xhigh"], "xhigh"],
+    [
+      "supported ultra alias",
+      "ultra",
+      ["none", "low", "medium", "high", "xhigh", "max"],
+      "max",
+    ],
+    ["max without capabilities", "max", undefined, "max"],
+    ["ultra without capabilities", "ultra", undefined, "max"],
+    ["unknown effort", "turbo", undefined, "turbo"],
+    [
+      "supported max",
+      "max",
+      ["none", "low", "medium", "high", "xhigh", "max"],
+      "max",
+    ],
+  ]
+  test.each(reasoningEffortCases)(
+    "forwards %s reasoning effort to native Responses",
+    async (_scenario, effort, supportedEfforts, expectedEffort) => {
+      if (supportedEfforts) {
+        state.models!.data[0].capabilities.supports = {
+          reasoning_effort: supportedEfforts,
+        }
+      }
+      createResponses.mockImplementation((payload) =>
+        Promise.resolve(createResponsesResult(payload.model)),
+      )
 
-    const response = await createApp().request("/v1/responses", {
-      body: JSON.stringify({
-        input: "hello",
-        model: "gpt-capability-test",
-        reasoning: { effort: "max" },
-      }),
-      headers: { "content-type": "application/json" },
-      method: "POST",
-    })
+      const response = await createApp().request("/v1/responses", {
+        body: JSON.stringify({
+          input: "hello",
+          model: "gpt-test",
+          reasoning: { effort },
+        }),
+        headers: { "content-type": "application/json" },
+        method: "POST",
+      })
 
-    expect(response.status).toBe(200)
-    expect(createResponses).toHaveBeenCalledTimes(1)
-    expect(createResponses.mock.calls[0][0].reasoning).toEqual({
-      effort: "xhigh",
-    })
-  })
-
-  test("maps ultra reasoning effort to max when max is supported", async () => {
-    state.models = {
-      object: "list",
-      data: [
-        {
-          capabilities: {
-            limits: { max_prompt_tokens: 128000 },
-            supports: {
-              reasoning_effort: [
-                "none",
-                "low",
-                "medium",
-                "high",
-                "xhigh",
-                "max",
-              ],
-            },
-          },
-          id: "gpt-ultra-capability",
-          supported_endpoints: ["/responses"],
-        },
-      ],
-    } as typeof state.models
-    createResponses.mockImplementation((payload) =>
-      Promise.resolve(createResponsesResult(payload.model)),
-    )
-
-    const response = await createApp().request("/v1/responses", {
-      body: JSON.stringify({
-        input: "hello",
-        model: "gpt-ultra-capability",
-        reasoning: { effort: "ultra" },
-      }),
-      headers: { "content-type": "application/json" },
-      method: "POST",
-    })
-
-    expect(response.status).toBe(200)
-    expect(createResponses).toHaveBeenCalledTimes(1)
-    expect(createResponses.mock.calls[0][0].reasoning).toEqual({
-      effort: "max",
-    })
-  })
-
-  test("preserves max reasoning effort when capabilities are unknown", async () => {
-    createResponses.mockImplementation((payload) =>
-      Promise.resolve(createResponsesResult(payload.model)),
-    )
-
-    const response = await createApp().request("/v1/responses", {
-      body: JSON.stringify({
-        input: "hello",
-        model: "gpt-test",
-        reasoning: { effort: "max" },
-      }),
-      headers: { "content-type": "application/json" },
-      method: "POST",
-    })
-
-    expect(response.status).toBe(200)
-    expect(createResponses).toHaveBeenCalledTimes(1)
-    expect(createResponses.mock.calls[0][0].reasoning).toEqual({
-      effort: "max",
-    })
-  })
-
-  test("maps ultra reasoning effort to max when capabilities are unknown", async () => {
-    createResponses.mockImplementation((payload) =>
-      Promise.resolve(createResponsesResult(payload.model)),
-    )
-
-    const response = await createApp().request("/v1/responses", {
-      body: JSON.stringify({
-        input: "hello",
-        model: "gpt-test",
-        reasoning: { effort: "ultra" },
-      }),
-      headers: { "content-type": "application/json" },
-      method: "POST",
-    })
-
-    expect(response.status).toBe(200)
-    expect(createResponses).toHaveBeenCalledTimes(1)
-    expect(createResponses.mock.calls[0][0].reasoning).toEqual({
-      effort: "max",
-    })
-  })
-
-  test("preserves unknown reasoning effort for upstream validation", async () => {
-    createResponses.mockImplementation((payload) =>
-      Promise.resolve(createResponsesResult(payload.model)),
-    )
-
-    const response = await createApp().request("/v1/responses", {
-      body: JSON.stringify({
-        input: "hello",
-        model: "gpt-test",
-        reasoning: { effort: "turbo" },
-      }),
-      headers: { "content-type": "application/json" },
-      method: "POST",
-    })
-
-    expect(response.status).toBe(200)
-    expect(createResponses).toHaveBeenCalledTimes(1)
-    expect(
-      (createResponses.mock.calls[0][0].reasoning as { effort?: string })
-        ?.effort,
-    ).toBe("turbo")
-  })
-
-  test("preserves supported max reasoning effort for native Responses", async () => {
-    state.models = {
-      object: "list",
-      data: [
-        {
-          capabilities: {
-            limits: { max_prompt_tokens: 128000 },
-            supports: {
-              reasoning_effort: [
-                "none",
-                "low",
-                "medium",
-                "high",
-                "xhigh",
-                "max",
-              ],
-            },
-          },
-          id: "gpt-max-capability",
-          supported_endpoints: ["/responses"],
-        },
-      ],
-    } as typeof state.models
-    createResponses.mockImplementation((payload) =>
-      Promise.resolve(createResponsesResult(payload.model)),
-    )
-
-    const response = await createApp().request("/v1/responses", {
-      body: JSON.stringify({
-        input: "hello",
-        model: "gpt-max-capability",
-        reasoning: { effort: "max" },
-      }),
-      headers: { "content-type": "application/json" },
-      method: "POST",
-    })
-
-    expect(response.status).toBe(200)
-    expect(createResponses).toHaveBeenCalledTimes(1)
-    expect(createResponses.mock.calls[0][0].reasoning).toEqual({
-      effort: "max",
-    })
-  })
+      expect(response.status).toBe(200)
+      expect(createResponses).toHaveBeenCalledTimes(1)
+      expect(
+        createResponses.mock.calls[0][0].reasoning as
+          | { effort?: string; summary?: string | null }
+          | null
+          | undefined,
+      ).toEqual({
+        effort: expectedEffort,
+        summary: "auto",
+      })
+    },
+  )
 
   for (const [transport, supportedEndpoints] of [
     ["http", ["/responses"]],
     ["websocket", ["/responses", "ws:/responses"]],
   ] as const) {
+    test(`translates Guardian agent messages before the ${transport} transport`, async () => {
+      state.models = {
+        object: "list",
+        data: [
+          {
+            capabilities: { limits: { max_prompt_tokens: 128000 } },
+            id: "gpt-test",
+            supported_endpoints: [...supportedEndpoints],
+          },
+        ],
+      } as typeof state.models
+      createResponses.mockImplementation((payload) =>
+        Promise.resolve(createResponsesResult(payload.model)),
+      )
+
+      const response = await createApp().request("/v1/responses", {
+        body: JSON.stringify({
+          model: "gpt-test",
+          prompt_cache_key: "guardian:01a12870-03e0-7331-8eec-2b0677454fba",
+          text: {
+            format: {
+              type: "json_schema",
+              name: "guardian_decision",
+              schema: { type: "object" },
+            },
+          },
+          input: [
+            { type: "message", role: "developer", content: "Review action" },
+            {
+              id: "amsg-1",
+              type: "agent_message",
+              author: "agent-a",
+              recipient: "agent-b",
+              content: [
+                { type: "input_text", text: "Planned action" },
+                {
+                  type: "encrypted_content",
+                  encrypted_content: "encrypted-handoff",
+                },
+              ],
+            },
+          ],
+        }),
+        headers: { "content-type": "application/json" },
+        method: "POST",
+      })
+
+      expect(response.status).toBe(200)
+      expect(createResponses).toHaveBeenCalledTimes(1)
+      const [payload, options] = createResponses.mock.calls[0]
+      expect(options.transport).toBe(transport)
+      expect(options.initiator).toBe("user")
+      expect(payload.input).toEqual([
+        { type: "message", role: "developer", content: "Review action" },
+        {
+          type: "message",
+          role: "user",
+          content: [{ type: "input_text", text: "Planned action" }],
+        },
+      ])
+      expect(payload.prompt_cache_key).toBe(
+        "guardian:01a12870-03e0-7331-8eec-2b0677454fba",
+      )
+      expect(payload.text?.format?.type).toBe("json_schema")
+    })
+
     test(`sanitizes unsupported Copilot input fields before the ${transport} transport`, async () => {
       state.models = {
         object: "list",
@@ -988,7 +1832,7 @@ describe("responses handler token usage", () => {
       expect(response.status).toBe(200)
       expect(createResponses).toHaveBeenCalledTimes(1)
       expect(createResponses.mock.calls[0][1]?.transport).toBe(transport)
-      expect(createResponses.mock.calls[0][1]?.signal).toBeInstanceOf(
+      expect(createResponses.mock.calls[0][1]?.clientSignal).toBeInstanceOf(
         AbortSignal,
       )
       expect(createResponses.mock.calls[0][0].input).toEqual([
@@ -1139,47 +1983,53 @@ describe("responses handler token usage", () => {
     ])
   })
 
-  test("does not compact input ending with compaction trigger when context management is disabled", async () => {
-    createResponses.mockImplementation((payload) =>
-      Promise.resolve(createResponsesResult(payload.model)),
-    )
+  test.each(["other-client/1.0", "opencode/2.0.24"])(
+    "preserves compaction trigger input with context management disabled for %s",
+    async (userAgent) => {
+      createResponses.mockImplementation((payload) =>
+        Promise.resolve(createResponsesResult(payload.model)),
+      )
 
-    const input = [
-      {
-        content: "old content before compaction",
-        role: "user",
-      },
-      {
-        encrypted_content: "cipher",
-        id: "compaction-1",
-        type: "compaction",
-      },
-      {
-        content: "Continue after the latest compaction.",
-        role: "user",
-      },
-      {
-        type: "compaction_trigger",
-      },
-    ]
+      const input = [
+        {
+          content: "old content before compaction",
+          role: "user",
+        },
+        {
+          encrypted_content: "cipher",
+          id: "compaction-1",
+          type: "compaction",
+        },
+        {
+          content: "Continue after the latest compaction.",
+          role: "user",
+        },
+        {
+          type: "compaction_trigger",
+        },
+      ]
 
-    const app = createApp()
-    const response = await app.request("/v1/responses", {
-      body: JSON.stringify({
-        input,
-        model: "gpt-test",
-      }),
-      headers: {
-        "content-type": "application/json",
-      },
-      method: "POST",
-    })
+      const app = createApp()
+      const response = await app.request("/v1/responses", {
+        body: JSON.stringify({
+          input,
+          model: "gpt-test",
+        }),
+        headers: {
+          "content-type": "application/json",
+          "user-agent": userAgent,
+        },
+        method: "POST",
+      })
 
-    expect(response.status).toBe(200)
-    expect(createResponses).toHaveBeenCalledTimes(1)
-    expect(createResponses.mock.calls[0][0].context_management).toBeUndefined()
-    expect(createResponses.mock.calls[0][0].input).toEqual(input)
-  })
+      expect(response.status).toBe(200)
+      expect(createResponses).toHaveBeenCalledTimes(1)
+      expect(
+        createResponses.mock.calls[0][0].context_management,
+      ).toBeUndefined()
+      expect(createResponses.mock.calls[0][0].input).toEqual(input)
+    },
+  )
 
   test("preserves custom apply_patch tools for Copilot Responses", async () => {
     createResponses.mockImplementation((payload) =>
@@ -1255,85 +2105,42 @@ describe("responses handler token usage", () => {
     ).toBe("workspace")
   })
 
-  test("disables context management for gpt-5.6 models even when responses context management is enabled", async () => {
-    state.models = {
-      object: "list",
-      data: [
-        {
-          capabilities: {
-            limits: {
-              max_prompt_tokens: 272000,
-            },
+  test.each(["gpt-5.6-sol", "gpt-6"])(
+    "disables context management for %s even when enabled",
+    async (model) => {
+      state.models = {
+        object: "list",
+        data: [
+          {
+            capabilities: { limits: { max_prompt_tokens: 272000 } },
+            id: model,
+            supported_endpoints: ["/responses"],
           },
-          id: "gpt-5.6-sol",
-          supported_endpoints: ["/responses"],
-        },
-      ],
-    } as typeof state.models
-    responsesUtilsDependencies.isContextManagementEnabledForResponses = () =>
-      true
-    responsesUtilsDependencies.getModelResponsesApiCompactThreshold = () =>
-      231200
-    createResponses.mockImplementation((payload) =>
-      Promise.resolve(createResponsesResult(payload.model)),
-    )
+        ],
+      } as typeof state.models
+      responsesUtilsDependencies.isContextManagementEnabledForResponses = () =>
+        true
+      responsesUtilsDependencies.getModelResponsesApiCompactThreshold = () =>
+        231200
+      createResponses.mockImplementation((payload) =>
+        Promise.resolve(createResponsesResult(payload.model)),
+      )
 
-    const app = createApp()
-    const response = await app.request("/v1/responses", {
-      body: JSON.stringify({
-        input: "hello",
-        model: "gpt-5.6-sol",
-      }),
-      headers: {
-        "content-type": "application/json",
-      },
-      method: "POST",
-    })
+      const response = await createApp().request("/v1/responses", {
+        body: JSON.stringify({ input: "hello", model }),
+        headers: { "content-type": "application/json" },
+        method: "POST",
+      })
 
-    expect(response.status).toBe(200)
-    expect(createResponses).toHaveBeenCalledTimes(1)
-    expect(createResponses.mock.calls[0][0].context_management).toBeUndefined()
-  })
+      expect(response.status).toBe(200)
+      expect(createResponses).toHaveBeenCalledTimes(1)
+      expect(
+        createResponses.mock.calls[0][0].context_management,
+      ).toBeUndefined()
+    },
+  )
 
-  test("disables context management for gpt-6 models even when responses context management is enabled", async () => {
-    state.models = {
-      object: "list",
-      data: [
-        {
-          capabilities: {
-            limits: {
-              max_prompt_tokens: 272000,
-            },
-          },
-          id: "gpt-6",
-          supported_endpoints: ["/responses"],
-        },
-      ],
-    } as typeof state.models
-    responsesUtilsDependencies.isContextManagementEnabledForResponses = () =>
-      true
-    createResponses.mockImplementation((payload) =>
-      Promise.resolve(createResponsesResult(payload.model)),
-    )
-
-    const app = createApp()
-    const response = await app.request("/v1/responses", {
-      body: JSON.stringify({
-        input: "hello",
-        model: "gpt-6",
-      }),
-      headers: {
-        "content-type": "application/json",
-      },
-      method: "POST",
-    })
-
-    expect(response.status).toBe(200)
-    expect(createResponses).toHaveBeenCalledTimes(1)
-    expect(createResponses.mock.calls[0][0].context_management).toBeUndefined()
-  })
-
-  test("uses Codex subagent headers for Responses request attribution", async () => {
+  test("uses root and current sessions for Responses request attribution", async () => {
     createResponses.mockImplementation((payload) =>
       Promise.resolve(createResponsesResult(payload.model)),
     )
@@ -1368,16 +2175,11 @@ describe("responses handler token usage", () => {
     const expectedSessionId = getUUID("root-session")
     expect(options?.initiator).toBe("agent")
     expect(options?.sessionId).toBe(expectedSessionId)
-    expect(options?.requestId).toBe(
-      generateRequestIdFromPayload(
-        { messages: payload.input },
-        expectedSessionId,
-      ),
-    )
+    expect(options?.requestId).toBe(getUUID("child-thread_"))
     expect(options?.subagentMarker).toEqual({
       agent_id: "child-thread",
-      agent_type: "collab_spawn",
-      session_id: "child-thread",
+      agent_type: "subagent",
+      session_id: "root-session",
     })
   })
 
@@ -1414,7 +2216,7 @@ describe("responses handler token usage", () => {
 
     const options = createResponses.mock.calls[0][1]
     const expectedSessionId = getUUID("root-session")
-    expect(options?.initiator).toBe("agent")
+    expect(options?.initiator).toBe("user")
     expect(options?.sessionId).toBe(expectedSessionId)
     expect(options?.requestId).toBe(
       generateRequestIdFromPayload(
@@ -1422,36 +2224,30 @@ describe("responses handler token usage", () => {
         expectedSessionId,
       ),
     )
-    expect(options?.subagentMarker).toEqual({
-      agent_id: "parent-thread",
-      agent_type: "collab_spawn",
-      session_id: "root-session",
-    })
+    expect(options?.subagentMarker).toBeNull()
   })
 
-  test("uses session headers when Codex subagent header is missing", async () => {
+  test("uses session affinity for the Responses request id before the codex thread", async () => {
     createResponses.mockImplementation((payload) =>
       Promise.resolve(createResponsesResult(payload.model)),
     )
 
-    const payload = {
-      input: [
-        {
-          content: [{ text: "hello", type: "input_text" }],
-          role: "user",
-        },
-      ],
-      model: "gpt-test",
-    }
-
     const app = createApp()
     const response = await app.request("/v1/responses", {
-      body: JSON.stringify(payload),
+      body: JSON.stringify({
+        input: [
+          {
+            content: [{ text: "hello", type: "input_text" }],
+            role: "user",
+          },
+        ],
+        model: "gpt-test",
+      }),
       headers: {
         "content-type": "application/json",
         "session-id": "root-session",
+        "x-opencode-session-id": " affinity-1 ",
         "thread-id": "child-thread",
-        "x-codex-parent-thread-id": "parent-thread",
       },
       method: "POST",
     })
@@ -1460,18 +2256,74 @@ describe("responses handler token usage", () => {
     expect(createResponses).toHaveBeenCalledTimes(1)
 
     const options = createResponses.mock.calls[0][1]
-    const expectedSessionId = getUUID("root-session")
-    const expectedRequestId = generateRequestIdFromPayload(
-      { messages: payload.input },
-      expectedSessionId,
-    )
-    expect(options?.initiator).toBe("user")
-    expect(options?.requestId).toBe(expectedRequestId)
-    expect(options?.sessionId).toBe(expectedSessionId)
-    expect(options?.subagentMarker).toBeNull()
+    expect(options?.sessionId).toBe(getUUID("root-session"))
+    expect(options?.requestId).toBe(getUUID("affinity-1_"))
   })
 
-  test("ignores unknown x-openai-subagent values", async () => {
+  test.each([
+    new Headers({
+      "session-id": "root-session",
+      "x-root-session-id": "plugin-root",
+      "x-session-id": "child-session",
+    }),
+    new Headers({
+      "x-root-session-id": "root-session",
+      "x-session-id": "child-session",
+    }),
+    new Headers({ "x-session-id": "root-session" }),
+    new Headers({
+      "session-id": " ",
+      "x-root-session-id": " root-session ",
+      "x-session-id": "child-session",
+    }),
+    new Headers({
+      "x-root-session-id": " ",
+      "x-session-id": "root-session",
+    }),
+  ])(
+    "attributes differing sessions without a Codex subagent header (%#)",
+    async (headers) => {
+      createResponses.mockImplementation((payload) =>
+        Promise.resolve(createResponsesResult(payload.model)),
+      )
+
+      const payload = {
+        input: [
+          {
+            content: [{ text: "hello", type: "input_text" }],
+            role: "user",
+          },
+        ],
+        model: "gpt-test",
+      }
+
+      headers.set("content-type", "application/json")
+      headers.set("thread-id", "child-thread")
+      headers.set("x-codex-parent-thread-id", "parent-thread")
+      const app = createApp()
+      const response = await app.request("/v1/responses", {
+        body: JSON.stringify(payload),
+        headers,
+        method: "POST",
+      })
+
+      expect(response.status).toBe(200)
+      expect(createResponses).toHaveBeenCalledTimes(1)
+
+      const options = createResponses.mock.calls[0][1]
+      const expectedSessionId = getUUID("root-session")
+      expect(options?.initiator).toBe("agent")
+      expect(options?.requestId).toBe(getUUID("child-thread_"))
+      expect(options?.sessionId).toBe(expectedSessionId)
+      expect(options?.subagentMarker).toEqual({
+        session_id: "root-session",
+        agent_id: "child-thread",
+        agent_type: "subagent",
+      })
+    },
+  )
+
+  test("attributes differing sessions independently of x-openai-subagent values", async () => {
     createResponses.mockImplementation((payload) =>
       Promise.resolve(createResponsesResult(payload.model)),
     )
@@ -1500,13 +2352,22 @@ describe("responses handler token usage", () => {
 
     expect(response.status).toBe(200)
     expect(createResponses).toHaveBeenCalledTimes(1)
-    expect(createResponses.mock.calls[0][1]?.initiator).toBe("user")
-    expect(createResponses.mock.calls[0][1]?.subagentMarker).toBeNull()
+    expect(createResponses.mock.calls[0][1]?.initiator).toBe("agent")
+    expect(createResponses.mock.calls[0][1]?.subagentMarker).toEqual({
+      session_id: "root-session",
+      agent_id: "child-thread",
+      agent_type: "subagent",
+    })
   })
 
-  test("accepts known Codex subagent header values", async () => {
-    for (const agentType of ["compact", "memory_consolidation", "review"]) {
-      createResponses.mockReset()
+  test.each(
+    ["collab_spawn", "compact", "memory_consolidation", "review"].flatMap(
+      (agentType) =>
+        [false, true].map((withParent) => ({ agentType, withParent })),
+    ),
+  )(
+    "attributes differing sessions regardless of hint $agentType or parent=$withParent",
+    async ({ agentType, withParent }) => {
       createResponses.mockImplementation((payload) =>
         Promise.resolve(createResponsesResult(payload.model)),
       )
@@ -1526,6 +2387,9 @@ describe("responses handler token usage", () => {
           "content-type": "application/json",
           "session-id": "root-session",
           "thread-id": "child-thread",
+          ...(withParent ?
+            { "x-codex-parent-thread-id": "parent-thread" }
+          : {}),
           "x-openai-subagent": agentType,
         },
         method: "POST",
@@ -1536,11 +2400,11 @@ describe("responses handler token usage", () => {
       expect(createResponses.mock.calls[0][1]?.initiator).toBe("agent")
       expect(createResponses.mock.calls[0][1]?.subagentMarker).toEqual({
         agent_id: "child-thread",
-        agent_type: agentType,
-        session_id: "child-thread",
+        agent_type: "subagent",
+        session_id: "root-session",
       })
-    }
-  })
+    },
+  )
 
   test("omits oversized input images before forwarding to Copilot Responses", async () => {
     state.models = {
@@ -1674,6 +2538,48 @@ describe("responses handler token usage", () => {
     ])
   })
 
+  test("enables vision header option when input images appear only in tool call outputs", async () => {
+    createResponses.mockImplementation((payload) =>
+      Promise.resolve(createResponsesResult(payload.model)),
+    )
+
+    const app = createApp()
+    const response = await app.request("/v1/responses", {
+      body: JSON.stringify({
+        input: [
+          {
+            content: [{ text: "take a screenshot", type: "input_text" }],
+            role: "user",
+          },
+          {
+            call_id: "call_vision_1",
+            output: [
+              {
+                detail: "low",
+                image_url: `data:image/png;base64,${"A".repeat(8)}`,
+                type: "input_image",
+              },
+            ],
+            status: "completed",
+            type: "function_call_output",
+          },
+        ],
+        model: "gpt-test",
+      }),
+      headers: {
+        "content-type": "application/json",
+      },
+      method: "POST",
+    })
+
+    expect(response.status).toBe(200)
+    expect(createResponses).toHaveBeenCalledTimes(1)
+    expect(createResponses.mock.calls[0][1]).toMatchObject({
+      initiator: "agent",
+      vision: true,
+    })
+  })
+
   test("records usage from failed streaming responses and falls back to interaction id", async () => {
     createResponses.mockImplementation(() =>
       Promise.resolve(
@@ -1770,6 +2676,147 @@ describe("responses handler token usage", () => {
   })
 })
 
+describe("Responses compaction stream IDs", () => {
+  for (const [transport, supportedEndpoints] of [
+    ["http", ["/responses"]],
+    ["websocket", ["/responses", "ws:/responses"]],
+  ] as const) {
+    test.each([true, false])(
+      `keeps one response and checkpoint over ${transport} with SSE event names=%s`,
+      async (includeEventName) => {
+        state.models!.data[0].supported_endpoints = [...supportedEndpoints]
+        const checkpoint = {
+          id: "checkpoint-added",
+          type: "compaction",
+          encrypted_content: "final-checkpoint",
+        } as const
+        const events: Array<ResponseStreamEvent> = [
+          {
+            type: "response.created",
+            sequence_number: 0,
+            response: {
+              ...createResponsesResult("gpt-test"),
+              id: "response-created",
+              status: "in_progress",
+            },
+          },
+          {
+            type: "response.in_progress",
+            sequence_number: 1,
+            response: {
+              ...createResponsesResult("gpt-test"),
+              id: "response-in-progress",
+              status: "in_progress",
+            },
+          },
+          {
+            type: "response.output_item.added",
+            sequence_number: 2,
+            output_index: 0,
+            item: { ...checkpoint, encrypted_content: "initial-checkpoint" },
+          },
+          {
+            type: "response.output_item.done",
+            sequence_number: 3,
+            output_index: 0,
+            item: { ...checkpoint, id: "checkpoint-done" },
+          },
+          {
+            type: "response.completed",
+            sequence_number: 4,
+            response: {
+              ...createResponsesResult("gpt-test"),
+              id: "response-completed",
+              output: [
+                {
+                  ...checkpoint,
+                  id: "checkpoint-completed",
+                  encrypted_content: "rewrapped-checkpoint",
+                },
+              ],
+            },
+          },
+        ]
+        const instructions = "x".repeat(256 * 1024)
+        const rawFrames = events.map((event) => {
+          const frame =
+            "response" in event ?
+              { ...event, response: { ...event.response, instructions } }
+            : event
+          return ` ${JSON.stringify(frame)} `
+        })
+        createResponses.mockImplementation(() =>
+          Promise.resolve(
+            streamChunks(
+              rawFrames.map((data, index) => {
+                const chunk =
+                  transport === "websocket" ?
+                    createResponsesWebSocketStreamChunk(data)
+                  : { data, event: events[index].type }
+                return {
+                  ...chunk,
+                  event: includeEventName ? chunk.event : undefined,
+                }
+              }),
+            ),
+          ),
+        )
+
+        const parseSpy = spyOn(JSON, "parse")
+        let body: string
+        try {
+          const response = await createApp().request("/v1/responses", {
+            body: JSON.stringify({
+              input: [
+                { role: "user", content: "Compact this conversation." },
+                { type: "compaction_trigger" },
+              ],
+              model: "gpt-test",
+              stream: true,
+            }),
+            headers: { "content-type": "application/json" },
+            method: "POST",
+          })
+          expect(response.status).toBe(200)
+          body = await response.text()
+          for (const data of rawFrames) {
+            expect(
+              parseSpy.mock.calls.filter(([input]) => input === data),
+            ).toHaveLength(1)
+          }
+        } finally {
+          parseSpy.mockRestore()
+        }
+        expect(body).toContain(`data: ${rawFrames[0]}\n`)
+        const forwarded = body
+          .split("\n")
+          .filter((line) => line.startsWith("data: "))
+          .map((line) => JSON.parse(line.slice(6)) as ResponseStreamEvent)
+
+        expect(createResponses.mock.calls[0][1].transport).toBe(transport)
+        expect(forwarded.map((event) => event.type)).toEqual(
+          events.map((event) => event.type),
+        )
+        const checkpointIds = new Set<string | undefined>()
+        for (const event of forwarded) {
+          if ("response" in event) {
+            expect(event.response.id).toBe("response-created")
+          }
+          if (event.type === "response.output_item.done") {
+            expect(event.item).toEqual(checkpoint)
+            checkpointIds.add(event.item.id)
+          }
+          if (event.type === "response.completed") {
+            expect(event.response.output).toEqual([checkpoint])
+            for (const item of event.response.output) checkpointIds.add(item.id)
+          }
+        }
+        expect([...checkpointIds]).toEqual([checkpoint.id])
+      },
+    )
+  }
+})
+
 describe("responses handler interrupted streams", () => {
   test("delivers failure events when the Messages stream ends before initialization", async () => {
     state.models = {
@@ -1836,6 +2883,120 @@ describe("responses handler interrupted streams", () => {
       "response.in_progress",
       "error",
       "response.failed",
+    ])
+  })
+})
+
+describe("responses handler native stream termination", () => {
+  const createdChunk = (model: string) => ({
+    data: JSON.stringify({
+      response: { ...createResponsesResult(model), status: "in_progress" },
+      sequence_number: 0,
+      type: "response.created",
+    }),
+    event: "response.created",
+  })
+
+  const completedChunk = (model: string) => ({
+    data: JSON.stringify({
+      response: createResponsesResult(model),
+      sequence_number: 1,
+      type: "response.completed",
+    }),
+    event: "response.completed",
+  })
+
+  const streamRequest = async (
+    chunks: () => AsyncGenerator<Record<string, unknown>>,
+  ) => {
+    createResponses.mockImplementation(() => Promise.resolve(chunks()))
+    const response = await createApp().request("/v1/responses", {
+      body: JSON.stringify({ input: "hello", model: "gpt-test", stream: true }),
+      headers: { "content-type": "application/json" },
+      method: "POST",
+    })
+    expect(response.status).toBe(200)
+    return (await response.text())
+      .split("\n")
+      .filter((line) => line.startsWith("data: "))
+      .map((line) => JSON.parse(line.slice(6)) as ResponseStreamEvent)
+  }
+
+  test("closes a stream that ended without a terminal event with response.failed", async () => {
+    const events = await streamRequest(async function* () {
+      await Promise.resolve()
+      yield createdChunk("gpt-test")
+    })
+
+    expect(events.map((event) => event.type)).toEqual([
+      "response.created",
+      "response.failed",
+    ])
+    const failed = events.at(-1)
+    expect(failed?.type === "response.failed" && failed.response).toMatchObject(
+      {
+        error: { code: "server_error" },
+        id: "resp-test",
+        model: "gpt-test",
+        status: "failed",
+      },
+    )
+  })
+
+  test("follows a bare upstream error event with a classified response.failed", async () => {
+    const events = await streamRequest(async function* () {
+      await Promise.resolve()
+      yield {
+        data: JSON.stringify({
+          code: null,
+          message: "Upstream connection lost",
+          param: null,
+          sequence_number: 0,
+          type: "error",
+        }),
+        event: "error",
+      }
+    })
+
+    expect(events.map((event) => event.type)).toEqual([
+      "error",
+      "response.failed",
+    ])
+    const failed = events[1]
+    expect(failed.type === "response.failed" && failed.response.error).toEqual({
+      code: "server_error",
+      message: "Upstream connection lost",
+    })
+  })
+
+  test("still sends response.failed when an undecodable event aborts the loop", async () => {
+    const errorSpy = spyOn(console, "error").mockImplementation(() => {})
+    try {
+      const events = await streamRequest(async function* () {
+        await Promise.resolve()
+        yield createdChunk("gpt-test")
+        yield { data: "{not json", event: "response.output_text.delta" }
+      })
+
+      expect(events.map((event) => event.type)).toEqual([
+        "response.created",
+        "response.failed",
+      ])
+    } finally {
+      errorSpy.mockRestore()
+    }
+  })
+
+  test("does not add events when the upstream sent its own terminal event", async () => {
+    const events = await streamRequest(async function* () {
+      await Promise.resolve()
+      yield createdChunk("gpt-test")
+      yield completedChunk("gpt-test")
+    })
+
+    expect(events.map((event) => event.type)).toEqual([
+      "response.created",
+      "response.completed",
     ])
   })
 })

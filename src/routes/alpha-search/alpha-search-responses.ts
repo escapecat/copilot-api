@@ -4,11 +4,12 @@ import consola from "consola"
 import {
   resolveEffectiveProviderType,
   resolveMappedModel,
+  resolveProviderConfigForModel,
   type ResolvedProviderConfig,
 } from "~/lib/config"
-import { HTTPError } from "~/lib/error"
+import { HTTPError } from "~/lib/http/error"
 import { debugJson, createHandlerLogger } from "~/lib/logger"
-import { findEndpointModel } from "~/lib/models"
+import { findEndpointModel } from "~/lib/catalog/models"
 import {
   createCopilotTokenUsageRecorder,
   createProviderTokenUsageRecorder,
@@ -16,7 +17,7 @@ import {
   normalizeResponsesUsage,
   type UsageTokens,
 } from "~/lib/token-usage"
-import { resolveProviderConfig } from "~/lib/provider-resolver"
+import { resolveProviderConfig } from "~/lib/providers/provider-resolver"
 import { generateRequestIdFromPayload, getUUID } from "~/lib/utils"
 import {
   alphaSearchRequestSchema,
@@ -454,6 +455,7 @@ function processSearchCommands(
 function processOpenCommands(
   commands: AlphaSearchCommands,
   state: SearchOperationState,
+  liveAccessAllowed: boolean,
 ): void {
   for (const command of commands.open ?? []) {
     const directSnapshot = getSnapshot(state.session, command.ref_id)
@@ -472,7 +474,10 @@ function processOpenCommands(
       state.output.push(unavailableReference(command.ref_id))
       continue
     }
-    const cached = findSnapshotByUrl(state.session, source.result.url)
+    const cached =
+      liveAccessAllowed && parseHttpUrl(command.ref_id) ? null : (
+        findSnapshotByUrl(state.session, source.result.url)
+      )
     if (cached) {
       state.output.push(renderSnapshot(cached, command.lineno))
       includeResult(state, source)
@@ -564,15 +569,16 @@ function processUnsupportedCommands(
 }
 
 function processCommandOperations(
-  commands: AlphaSearchCommands,
+  request: AlphaSearchRequest,
   state: SearchOperationState,
   now: number,
 ): void {
+  const commands = request.commands ?? {}
   processSearchCommands(commands, state)
   if ((commands.image_query?.length ?? 0) > 0) {
     state.warnings.push(IMAGE_UNSUPPORTED)
   }
-  processOpenCommands(commands, state)
+  processOpenCommands(commands, state, supportsLiveAccess(request))
   processClickCommands(commands, state)
   processFindCommands(commands, state)
   if ((commands.screenshot?.length ?? 0) > 0) {
@@ -644,7 +650,10 @@ async function resolveRemoteModel(
       )
     }
 
-    return { model, providerConfig }
+    return {
+      model,
+      providerConfig: resolveProviderConfigForModel(providerConfig, model),
+    }
   }
 
   const selectedModel =
@@ -698,7 +707,7 @@ async function requestProviderSearch(
     providerConfig,
     payload,
     c.req.raw.headers,
-    { signal: c.req.raw.signal },
+    { clientSignal: c.req.raw.signal },
   )
   if (!upstreamResponse.ok) {
     throw new HTTPError(
@@ -728,7 +737,7 @@ async function requestCopilotSearch(
   model: string,
   requestId: string,
   sessionId: string,
-  signal?: AbortSignal,
+  clientSignal?: AbortSignal,
 ): Promise<ResponsesResult> {
   debugJson(logger, "Alpha search Copilot Responses request:", payload)
   const result = (await alphaSearchResponsesDependencies.createResponses(
@@ -739,7 +748,7 @@ async function requestCopilotSearch(
       transport: "http",
       requestId,
       sessionId,
-      signal,
+      clientSignal,
     },
   )) as ResponsesResult
   debugJson(logger, "Alpha search Copilot Responses result:", result)
@@ -1005,8 +1014,7 @@ export async function handleAlphaSearchResponses(
     nextReferenceIndex: 0,
   }
   const state = createSearchOperationState(session, turn)
-  const commands = request.commands ?? {}
-  processCommandOperations(commands, state, now)
+  processCommandOperations(request, state, now)
 
   addLiveAccessWarning(request, state)
 

@@ -3,10 +3,14 @@ import type { Context } from "hono"
 
 import { streamSSE, type SSEMessage } from "hono/streaming"
 
+import { guardChatCompletionsStream } from "~/lib/http/chat-completions-stream"
 import { resolveMappedModel } from "~/lib/config"
+import { recordChatCompletionFirstToken } from "~/lib/http/first-token"
 import { createHandlerLogger, debugJson } from "~/lib/logger"
-import { findEndpointModel } from "~/lib/models"
-import { resolveConfiguredProviderModelAlias } from "~/lib/provider-resolver"
+import { findEndpointModel } from "~/lib/catalog/models"
+import { writeSSEIfConnected } from "~/lib/http/sse"
+import { setPluginRequestModel } from "~/lib/http/request-events"
+import { resolveConfiguredProviderModelAlias } from "~/lib/providers/provider-resolver"
 import {
   createCopilotTokenUsageRecorder,
   normalizeOpenAIUsage,
@@ -14,18 +18,24 @@ import {
   type UsageTokens,
 } from "~/lib/token-usage"
 import { generateRequestIdFromPayload, getUUID, isNullish } from "~/lib/utils"
+import { normalizeToolSchema } from "~/routes/messages/completions-translation"
 import { handleProviderChatCompletionsForProvider } from "~/routes/provider/chat-completions/handler"
 import type {
-  ChatCompletionChunk,
   ChatCompletionResponse,
   ChatCompletionsPayload,
+  Tool,
 } from "~/lib/types/chat-completions"
 import { createChatCompletions } from "~/services/copilot/create-chat-completions"
 
 const logger = createHandlerLogger("chat-completions-handler")
 
+export const chatCompletionsHandlerDependencies = {
+  createChatCompletions,
+}
+
 export async function handleCompletion(c: Context) {
   let payload = await c.req.json<ChatCompletionsPayload>()
+  setPluginRequestModel(payload.model)
   const requestedModel = payload.model
   payload.model = resolveMappedModel(payload.model)
   if (payload.model !== requestedModel) {
@@ -46,6 +56,10 @@ export async function handleCompletion(c: Context) {
   }
 
   debugJson(logger, "Request payload:", payload)
+
+  if (Array.isArray(payload.tools)) {
+    payload.tools = payload.tools.map(normalizeToolParameters)
+  }
 
   const selectedModel = findEndpointModel(payload.model)
   payload.model = selectedModel?.id ?? payload.model
@@ -80,10 +94,12 @@ export async function handleCompletion(c: Context) {
     model: payload.model,
   })
 
-  const response = await createChatCompletions(payload, {
-    requestId,
-    sessionId,
-  })
+  const response =
+    await chatCompletionsHandlerDependencies.createChatCompletions(payload, {
+      clientSignal: c.req.raw.signal,
+      requestId,
+      sessionId,
+    })
 
   if (isNonStreaming(response)) {
     debugJson(logger, "Non-streaming response:", response)
@@ -100,21 +116,26 @@ export async function handleCompletion(c: Context) {
   return streamSSE(c, async (stream) => {
     let usage: UsageTokens = {}
 
-    for await (const chunk of response) {
-      debugJson(logger, "Streaming chunk:", chunk)
-      const parsedChunk = parseChatCompletionChunk(chunk)
-      if (parsedChunk?.usage || parsedChunk?.copilot_usage) {
-        usage = {
-          ...normalizeOpenAIUsage(parsedChunk.usage),
-          total_nano_aiu: normalizeOptionalToken(
-            parsedChunk.copilot_usage?.total_nano_aiu,
-          ),
+    try {
+      for await (const {
+        message: chunk,
+        completion: parsedChunk,
+      } of guardChatCompletionsStream(response)) {
+        debugJson(logger, "Streaming chunk:", chunk)
+        recordChatCompletionFirstToken(parsedChunk)
+        if (parsedChunk?.usage || parsedChunk?.copilot_usage) {
+          usage = {
+            ...normalizeOpenAIUsage(parsedChunk.usage),
+            total_nano_aiu: normalizeOptionalToken(
+              parsedChunk.copilot_usage?.total_nano_aiu,
+            ),
+          }
         }
+        await writeSSEIfConnected(stream, chunk as SSEMessage)
       }
-      await stream.writeSSE(chunk as SSEMessage)
+    } finally {
+      recordUsage(usage)
     }
-
-    recordUsage(usage)
   })
 }
 
@@ -122,17 +143,28 @@ const isNonStreaming = (
   response: Awaited<ReturnType<typeof createChatCompletions>>,
 ): response is ChatCompletionResponse => Object.hasOwn(response, "choices")
 
-const parseChatCompletionChunk = (
-  chunk: unknown,
-): ChatCompletionChunk | null => {
-  const data = (chunk as { data?: string }).data
-  if (!data || data === "[DONE]") {
-    return null
+// Copilot's Gemini models reject `type: "object"` tool schemas without
+// `properties`, which OpenAI clients may send for argument-less tools.
+// Request bodies are not validated, so tools without an object `parameters`
+// schema (including malformed entries) are forwarded unchanged.
+const normalizeToolParameters = (tool: Tool): Tool => {
+  const value: unknown = tool
+  if (
+    !isRecord(value)
+    || !isRecord(value.function)
+    || !isRecord(value.function.parameters)
+  ) {
+    return tool
   }
+  return {
+    ...tool,
+    function: {
+      ...tool.function,
+      parameters: normalizeToolSchema(value.function.parameters),
+    },
+  }
+}
 
-  try {
-    return JSON.parse(data) as ChatCompletionChunk
-  } catch {
-    return null
-  }
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
 }

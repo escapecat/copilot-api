@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 
-import { QUICK_PROVIDER_CONFIGS } from "~/lib/quick-providers"
+import { QUICK_PROVIDER_CONFIGS } from "~/lib/config/quick-providers"
 
 describe("quick provider configs", () => {
   test("uses Anthropic defaults for DeepSeek", () => {
@@ -24,7 +24,7 @@ describe("quick provider configs", () => {
   test("uses OpenAI-compatible defaults for Kimi", () => {
     expect(QUICK_PROVIDER_CONFIGS.kimi).toEqual({
       baseUrl: "https://api.kimi.com/coding",
-      editableType: false,
+      editableType: true,
       pricingCurrency: "USD",
       type: "openai-compatible",
     })

@@ -1,15 +1,21 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
 
-import type { ResponsesPayload, ResponsesResult } from "~/lib/types/responses"
+import type { ResponsesPayload } from "~/lib/types/responses"
 
 import {
   copilotHeaders,
   copilotWebSocketHeaders,
   prepareForCompact,
   prepareInteractionHeaders,
-} from "~/lib/api-config"
-import { COMPACT_REQUEST } from "~/lib/compact"
+} from "~/lib/providers/api-config"
+import { COMPACT_REQUEST } from "~/lib/http/compact"
+import { getConfig, invalidateConfigCache } from "~/lib/config"
+import { PATHS } from "~/lib/storage/paths"
 import { state } from "~/lib/state"
+import { translateAnthropicMessagesToResponsesPayload } from "~/routes/messages/responses-translation"
 import {
   buildResponsesWebSocketPoolKey,
   buildResponsesWebSocketPayload,
@@ -18,8 +24,12 @@ import {
   prepareResponsesWebSocketRequest,
 } from "~/services/copilot/create-responses"
 
+import { createResponsesResult } from "./fixtures/responses"
+
 const originalFetch = globalThis.fetch
 const originalOauthApp = process.env.COPILOT_API_OAUTH_APP
+const originalConfigPath = PATHS.CONFIG_PATH
+let configDir: string
 const originalState = {
   accountType: state.accountType,
   copilotToken: state.copilotToken,
@@ -28,26 +38,6 @@ const originalState = {
   vsCodeSessionId: state.vsCodeSessionId,
   vsCodeVersion: state.vsCodeVersion,
 }
-
-const createResponsesResult = (model: string): ResponsesResult => ({
-  created_at: 0,
-  error: null,
-  id: "resp-test",
-  incomplete_details: null,
-  instructions: null,
-  metadata: null,
-  model,
-  object: "response",
-  output: [],
-  output_text: "",
-  parallel_tool_calls: false,
-  status: "completed",
-  temperature: null,
-  tool_choice: "auto",
-  tools: [],
-  top_p: null,
-  usage: null,
-})
 
 const fetchMock = mock((_url: string | URL | Request, _init?: RequestInit) =>
   Promise.resolve(
@@ -61,13 +51,17 @@ const fetchMock = mock((_url: string | URL | Request, _init?: RequestInit) =>
 )
 
 beforeEach(() => {
+  configDir = fs.mkdtempSync(path.join(os.tmpdir(), "create-responses-config-"))
+  PATHS.CONFIG_PATH = path.join(configDir, "config.json")
+  fs.writeFileSync(PATHS.CONFIG_PATH, "{}")
+  invalidateConfigCache()
   delete process.env.COPILOT_API_OAUTH_APP
   state.accountType = "individual"
   state.copilotToken = "test-token"
   state.macMachineId = "machine-1"
   state.vsCodeDeviceId = "device-1"
   state.vsCodeSessionId = "session-1"
-  state.vsCodeVersion = "1.120.0"
+  state.vsCodeVersion = "1.144.0"
 
   fetchMock.mockClear()
   ;(globalThis as unknown as { fetch: typeof fetch }).fetch =
@@ -75,6 +69,9 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  PATHS.CONFIG_PATH = originalConfigPath
+  invalidateConfigCache()
+  fs.rmSync(configDir, { recursive: true, force: true })
   if (originalOauthApp === undefined) {
     delete process.env.COPILOT_API_OAUTH_APP
   } else {
@@ -181,6 +178,136 @@ describe("createResponses", () => {
     >
     expect(body.initiator).toBeUndefined()
     expect(body.type).toBeUndefined()
+    expect(body).not.toHaveProperty("max_output_tokens")
+  })
+
+  test("raises the one-token Messages model probe to the Copilot minimum", async () => {
+    const payload = translateAnthropicMessagesToResponsesPayload({
+      model: "gpt-6-astra",
+      max_tokens: 1,
+      stream: false,
+      messages: [{ role: "user", content: "Hi" }],
+    })
+
+    await createResponses(payload, {
+      initiator: "user",
+      requestId: "request-model-probe",
+      vision: false,
+    })
+
+    const [, init] = fetchMock.mock.calls[0]
+    const body = JSON.parse(init?.body as string) as ResponsesPayload
+    expect(body.max_output_tokens).toBe(16)
+    expect(payload.max_output_tokens).toBe(1)
+  })
+
+  test.each([
+    { maxOutputTokens: 15, expected: 16 },
+    { maxOutputTokens: 16, expected: 16 },
+    { maxOutputTokens: 64, expected: 64 },
+    { maxOutputTokens: null, expected: null },
+    { maxOutputTokens: 0, expected: 0 },
+    { maxOutputTokens: -1, expected: -1 },
+    { maxOutputTokens: 1.5, expected: 1.5 },
+  ])(
+    "sends the expected Copilot HTTP limit for max_output_tokens %j",
+    async ({ maxOutputTokens, expected }) => {
+      const payload: ResponsesPayload = {
+        input: "hello",
+        model: "gpt-test",
+        max_output_tokens: maxOutputTokens,
+      }
+
+      await createResponses(payload, {
+        initiator: "user",
+        requestId: "request-output-limit",
+        vision: false,
+      })
+
+      const [, init] = fetchMock.mock.calls[0]
+      const body = JSON.parse(init?.body as string) as ResponsesPayload
+      expect(body.max_output_tokens).toBe(expected)
+    },
+  )
+
+  test.each([
+    { models: undefined },
+    { models: [] },
+    { models: ["gpt-6-astra"] },
+    { models: ["gpt-6-luna-preview"] },
+  ])(
+    "preserves HTTP output token replay include for unlisted models with config %j",
+    async ({ models }) => {
+      getConfig().noEncryptedOutputModels = models
+      const payload: ResponsesPayload = {
+        include: ["reasoning.encrypted_content", "output.encrypted_content"],
+        input: "hello",
+        model: "gpt-6-luna",
+      }
+
+      await createResponses(payload, {
+        initiator: "user",
+        requestId: "request-1",
+        vision: false,
+      })
+
+      const [, init] = fetchMock.mock.calls[0]
+      const body = JSON.parse(
+        (init as RequestInit).body as string,
+      ) as ResponsesPayload
+      expect(body.include).toEqual([
+        "reasoning.encrypted_content",
+        "output.encrypted_content",
+      ])
+      expect(payload.include).toEqual(body.include)
+    },
+  )
+
+  test("removes output token replay include for configured Copilot HTTP models", async () => {
+    getConfig().noEncryptedOutputModels = ["gpt-6-astra"]
+    const payload: ResponsesPayload = {
+      include: ["reasoning.encrypted_content", "output.encrypted_content"],
+      input: "hello",
+      model: "gpt-6-astra",
+    }
+
+    await createResponses(payload, {
+      initiator: "user",
+      requestId: "request-1",
+      vision: false,
+    })
+
+    const [, init] = fetchMock.mock.calls[0]
+    const body = JSON.parse(
+      (init as RequestInit).body as string,
+    ) as ResponsesPayload
+    expect(body.include).toEqual(["reasoning.encrypted_content"])
+    expect(payload.include).toEqual([
+      "reasoning.encrypted_content",
+      "output.encrypted_content",
+    ])
+  })
+
+  test("omits include when only unsupported output token replay is requested", async () => {
+    getConfig().noEncryptedOutputModels = ["gpt-6-astra"]
+    const payload: ResponsesPayload = {
+      include: ["output.encrypted_content"],
+      input: "hello",
+      model: "gpt-6-astra",
+    }
+
+    await createResponses(payload, {
+      initiator: "user",
+      requestId: "request-1",
+      vision: false,
+    })
+
+    const [, init] = fetchMock.mock.calls[0]
+    const body = JSON.parse(
+      (init as RequestInit).body as string,
+    ) as ResponsesPayload
+    expect(body).not.toHaveProperty("include")
+    expect(payload.include).toEqual(["output.encrypted_content"])
   })
 
   test("sets subagent interaction headers for HTTP responses requests", async () => {
@@ -315,13 +442,13 @@ describe("createResponses", () => {
       "Copilot-Integration-Id": "vscode-chat",
       "Copilot-Vision-Request": "true",
       "Editor-Device-Id": "device-1",
-      "Editor-Plugin-Version": "copilot-chat/0.58.0",
-      "Editor-Version": "vscode/1.120.0",
+      "Editor-Plugin-Version": "copilot-chat/0.72.0",
+      "Editor-Version": "vscode/1.144.0",
       "OpenAI-Intent": "conversation-agent",
       "VScode-SessionId": "session-1",
       "VScode-MachineId": "machine-1",
       "X-Agent-Task-Id": "request-1",
-      "X-GitHub-Api-Version": "2026-06-01",
+      "X-GitHub-Api-Version": "2026-08-01",
       "X-Interaction-Id": "interaction-1",
       "X-Interaction-Type": "conversation-agent",
       "X-Request-Id": "request-1",

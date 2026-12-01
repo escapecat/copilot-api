@@ -1,7 +1,19 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  mock,
+  spyOn,
+  test,
+} from "bun:test"
 import { Hono } from "hono"
 
 import type { ResolvedProviderConfig } from "~/lib/config"
+import { installModelsDevCatalog } from "~/lib/catalog/models-dev-cache"
+import { traceIdMiddleware } from "~/lib/http/trace"
+
+import { modelsDevCatalogFixture } from "./fixtures/models-dev-catalog"
 
 const actualConfigModule = await import("~/lib/config")
 const actualTokenUsageModule = await import("~/lib/token-usage")
@@ -10,20 +22,21 @@ let providerConfig: ResolvedProviderConfig | null = null
 
 const noopTokenUsageRecorder = () => {}
 
-const createNoopProviderTokenUsageRecorder = () => noopTokenUsageRecorder
+let restoreTokenUsageRecorder = () => {}
 
 await mock.module("~/lib/config", () => ({
   ...actualConfigModule,
   getProviderConfig: () => providerConfig,
 }))
 
-await mock.module("~/lib/token-usage", () => ({
-  ...actualTokenUsageModule,
-  createProviderTokenUsageRecorder: createNoopProviderTokenUsageRecorder,
-}))
-
 const { providerMessageRoutes } = await import(
   "~/routes/provider/messages/route"
+)
+const { createOpenAICompatiblePayload } = await import(
+  "~/routes/provider/messages/handlers/openai-compatible"
+)
+const { translateResponsesToMessages } = await import(
+  "~/routes/responses/messages-translation"
 )
 
 const originalFetch = globalThis.fetch
@@ -69,6 +82,7 @@ const fetchMock = mock((_url: string | URL | Request, _init?: RequestInit) =>
 
 const createApp = () => {
   const app = new Hono()
+  app.use(traceIdMiddleware)
   app.route("/:provider/v1/messages", providerMessageRoutes)
   return app
 }
@@ -102,6 +116,12 @@ const parseSseData = (text: string): Array<Record<string, unknown>> =>
     )
 
 beforeEach(() => {
+  const recorder = spyOn(
+    actualTokenUsageModule,
+    "createProviderTokenUsageRecorder",
+  ).mockImplementation(() => noopTokenUsageRecorder)
+  restoreTokenUsageRecorder = () => recorder.mockRestore()
+  installModelsDevCatalog(modelsDevCatalogFixture)
   providerConfig = {
     name: "dashscope",
     type: "openai-compatible",
@@ -128,11 +148,60 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  restoreTokenUsageRecorder()
   ;(globalThis as unknown as { fetch: typeof fetch }).fetch = originalFetch
   providerConfig = null
 })
 
 describe("openai-compatible provider messages", () => {
+  test.each([
+    { session: "root", root: "root", parent: undefined, expected: "root" },
+    {
+      session: "child-a",
+      root: "root",
+      parent: "root",
+      expected: "root",
+    },
+    {
+      session: "child-b",
+      root: "root",
+      parent: "root",
+      expected: "root",
+    },
+    {
+      session: "other-child",
+      root: "other-root",
+      parent: "parent",
+      expected: "other-root",
+    },
+  ])(
+    "uses root cache groups for session $session",
+    async ({ session, root, parent, expected }) => {
+      const headers = new Headers({
+        "content-type": "application/json",
+        "x-root-session-id": root,
+        "x-opencode-session-id": session,
+      })
+      if (parent) headers.set("x-parent-session-id", parent)
+      const response = await createApp().request("/dash/v1/messages", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model: "qwen-plus",
+          max_tokens: 128,
+          metadata: { user_id: JSON.stringify({ session_id: session }) },
+          messages: [{ role: "user", content: "hello" }],
+        }),
+      })
+
+      expect(response.status).toBe(200)
+      const init = fetchMock.mock.calls[0][1] as RequestInit
+      expect(JSON.parse(init.body as string)).toMatchObject({
+        prompt_cache_key: expected,
+      })
+    },
+  )
+
   test("merges message-level system prompts before OpenAI-compatible translation", async () => {
     providerConfig = {
       ...providerConfig,
@@ -340,7 +409,8 @@ describe("openai-compatible provider messages", () => {
     expect(events.at(-1)).toEqual({
       type: "error",
       error: {
-        message: "An unexpected error occurred during streaming.",
+        message:
+          "An unexpected error occurred during streaming, retry your request.",
         type: "api_error",
       },
     })
@@ -383,7 +453,8 @@ describe("openai-compatible provider messages", () => {
       {
         type: "error",
         error: {
-          message: "An unexpected error occurred during streaming.",
+          message:
+            "An unexpected error occurred during streaming, retry your request.",
           type: "api_error",
         },
       },
@@ -420,6 +491,191 @@ describe("openai-compatible provider messages", () => {
     const init = fetchMock.mock.calls[0][1] as RequestInit
     const body = JSON.parse(init.body as string) as Record<string, unknown>
     expect(body.parallel_tool_calls).toBe(false)
+  })
+
+  test("omits parallel_tool_calls when request has no tools", async () => {
+    const app = createApp()
+    const response = await app.request("/dash/v1/messages", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        max_tokens: 128,
+        messages: [{ role: "user", content: "hello" }],
+        model: "qwen-plus",
+      }),
+    })
+
+    expect(response.status).toBe(200)
+    const init = fetchMock.mock.calls[0][1] as RequestInit
+    const body = JSON.parse(init.body as string) as Record<string, unknown>
+    expect(body).not.toHaveProperty("tools")
+    expect(body).not.toHaveProperty("parallel_tool_calls")
+  })
+
+  test("omits parallel_tool_calls when translated tools array is empty", async () => {
+    const app = createApp()
+    const emptyToolsResponse = await app.request("/dash/v1/messages", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        max_tokens: 128,
+        messages: [{ role: "user", content: "hello" }],
+        model: "qwen-plus",
+        tools: [],
+      }),
+    })
+
+    expect(emptyToolsResponse.status).toBe(200)
+    const emptyInit = fetchMock.mock.calls[0][1] as RequestInit
+    const emptyBody = JSON.parse(emptyInit.body as string) as Record<
+      string,
+      unknown
+    >
+    expect(emptyBody.tools).toEqual([])
+    expect(emptyBody).not.toHaveProperty("parallel_tool_calls")
+
+    const emptyToolsWithChoiceResponse = await app.request(
+      "/dash/v1/messages",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          max_tokens: 128,
+          messages: [{ role: "user", content: "hello" }],
+          model: "qwen-plus",
+          tools: [],
+          tool_choice: {
+            type: "auto",
+            disable_parallel_tool_use: true,
+          },
+        }),
+      },
+    )
+
+    expect(emptyToolsWithChoiceResponse.status).toBe(200)
+    const emptyWithChoiceInit = fetchMock.mock.calls[1][1] as RequestInit
+    const emptyWithChoiceBody = JSON.parse(
+      emptyWithChoiceInit.body as string,
+    ) as Record<string, unknown>
+    expect(emptyWithChoiceBody.tools).toEqual([])
+    expect(emptyWithChoiceBody).not.toHaveProperty("tool_choice")
+    expect(emptyWithChoiceBody).not.toHaveProperty("parallel_tool_calls")
+
+    const strippedWebSearchResponse = await app.request("/dash/v1/messages", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        max_tokens: 128,
+        messages: [{ role: "user", content: "hello" }],
+        model: "qwen-plus",
+        tools: [{ type: "web_search_20250305", name: "web_search" }],
+        tool_choice: {
+          type: "auto",
+          disable_parallel_tool_use: true,
+        },
+      }),
+    })
+
+    expect(strippedWebSearchResponse.status).toBe(200)
+    const strippedInit = fetchMock.mock.calls[2][1] as RequestInit
+    const strippedBody = JSON.parse(strippedInit.body as string) as Record<
+      string,
+      unknown
+    >
+    expect(strippedBody.tools).toEqual([])
+    expect(strippedBody).not.toHaveProperty("tool_choice")
+    expect(strippedBody).not.toHaveProperty("parallel_tool_calls")
+  })
+
+  test("defaults parallel_tool_calls to true when tools are present and preserves explicit disable_parallel_tool_use", async () => {
+    const app = createApp()
+    const defaultResponse = await app.request("/dash/v1/messages", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        max_tokens: 128,
+        messages: [{ role: "user", content: "check weather" }],
+        model: "qwen-plus",
+        tools: [
+          {
+            name: "get_weather",
+            input_schema: { type: "object", properties: {} },
+          },
+        ],
+      }),
+    })
+
+    expect(defaultResponse.status).toBe(200)
+    const defaultInit = fetchMock.mock.calls[0][1] as RequestInit
+    const defaultBody = JSON.parse(defaultInit.body as string) as Record<
+      string,
+      unknown
+    >
+    expect(defaultBody.parallel_tool_calls).toBe(true)
+
+    const disabledResponse = await app.request("/dash/v1/messages", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        max_tokens: 128,
+        messages: [{ role: "user", content: "check weather" }],
+        model: "qwen-plus",
+        tools: [
+          {
+            name: "get_weather",
+            input_schema: { type: "object", properties: {} },
+          },
+        ],
+        tool_choice: {
+          type: "auto",
+          disable_parallel_tool_use: true,
+        },
+      }),
+    })
+
+    expect(disabledResponse.status).toBe(200)
+    const disabledInit = fetchMock.mock.calls[1][1] as RequestInit
+    const disabledBody = JSON.parse(disabledInit.body as string) as Record<
+      string,
+      unknown
+    >
+    expect(disabledBody.parallel_tool_calls).toBe(false)
+  })
+
+  test("omits parallel_tool_calls on tool-less streaming Responses-to-provider translation", () => {
+    const translation = translateResponsesToMessages(
+      {
+        model: "gpt-4.1",
+        input: "hello",
+        max_output_tokens: 128,
+        stream: true,
+      },
+      { model: "gpt-4.1" },
+    )
+
+    const openAIPayload = createOpenAICompatiblePayload(
+      translation.messagesPayload,
+      undefined,
+      providerConfig!,
+    )
+
+    expect(openAIPayload.max_completion_tokens).toBe(128)
+    expect(openAIPayload.stream).toBe(true)
+    expect(openAIPayload.stream_options).toEqual({ include_usage: true })
+    expect(openAIPayload.tools).toBeUndefined()
+    expect(Object.hasOwn(openAIPayload, "parallel_tool_calls")).toBe(false)
   })
 
   test("maps Anthropic thinking budget to OpenAI-compatible thinking_budget", async () => {
@@ -609,6 +865,39 @@ describe("openai-compatible provider context cache", () => {
 })
 
 describe("openai-compatible provider message content", () => {
+  test("joins multiple DashScope assistant text blocks into a string", async () => {
+    const app = createApp()
+    const response = await app.request("/dash/v1/messages", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        max_tokens: 128,
+        messages: [
+          { role: "user", content: "first" },
+          {
+            role: "assistant",
+            content: [
+              { type: "text", text: "Hello, " },
+              { type: "text", text: "world." },
+            ],
+          },
+          { role: "user", content: "continue" },
+        ],
+        model: "qwen-plus",
+      }),
+    })
+
+    expect(response.status).toBe(200)
+    const init = fetchMock.mock.calls[0][1] as RequestInit
+    const body = JSON.parse(init.body as string) as {
+      messages: Array<Record<string, unknown>>
+    }
+    expect(body.messages[1]).toMatchObject({
+      role: "assistant",
+      content: "Hello, world.",
+    })
+  })
+
   test("sends assistant thinking history as reasoning_content", async () => {
     const app = createApp()
     const response = await app.request("/dash/v1/messages", {
@@ -652,17 +941,355 @@ describe("openai-compatible provider message content", () => {
       messages: Array<Record<string, unknown>>
     }
     expect(body.messages[1]).toMatchObject({
-      content: [
-        {
-          type: "text",
-          text: "previous answer",
-        },
-      ],
+      content: "previous answer",
       reasoning_content: "empty signature thinking",
       role: "assistant",
     })
     expect(body.messages[1]).not.toHaveProperty("reasoning_text")
     expect(body.messages[1]).not.toHaveProperty("reasoning_opaque")
+    expect(body.messages[1]).not.toHaveProperty("reasoning")
+  })
+})
+
+describe("opencode-go reasoning compatibility", () => {
+  const useOpencodeGoProvider = () => {
+    providerConfig = {
+      name: "opencode-go",
+      type: "openai-compatible",
+      baseUrl: "https://opencode.ai/zen/go",
+      apiKey: "provider-key",
+      authType: "authorization",
+      models: {
+        "hy4-preview": {
+          toolContentSupportType: [],
+        },
+      },
+    }
+  }
+
+  test("translates reasoning deltas to Anthropic thinking events", async () => {
+    useOpencodeGoProvider()
+    const reasoningChunk = {
+      id: "gen-1788267775-qTbelOO6wDJXzNXu9Hej",
+      object: "chat.completion.chunk",
+      created: 1788267775,
+      model: "hy4-preview",
+      choices: [
+        {
+          index: 0,
+          finish_reason: null,
+          delta: {
+            role: "assistant",
+            content: "",
+            reasoning: "thinking...",
+            reasoning_details: [
+              {
+                type: "reasoning.text",
+                text: "thinking...",
+                format: "unknown",
+                index: 0,
+              },
+            ],
+          },
+        },
+      ],
+    }
+    const contentChunk = {
+      id: "gen-1788267775-qTbelOO6wDJXzNXu9Hej",
+      object: "chat.completion.chunk",
+      created: 1788267775,
+      model: "hy4-preview",
+      choices: [
+        {
+          index: 0,
+          finish_reason: null,
+          delta: { content: "answer" },
+        },
+      ],
+    }
+    const doneChunk = {
+      id: "gen-1788267775-qTbelOO6wDJXzNXu9Hej",
+      object: "chat.completion.chunk",
+      created: 1788267775,
+      model: "hy4-preview",
+      choices: [{ index: 0, finish_reason: "stop", delta: {} }],
+      usage: {
+        prompt_tokens: 8,
+        completion_tokens: 3,
+        total_tokens: 11,
+      },
+    }
+    fetchMock.mockImplementationOnce(() =>
+      Promise.resolve(
+        createSseStreamResponse([reasoningChunk, contentChunk, doneChunk]),
+      ),
+    )
+
+    const app = createApp()
+    const response = await app.request("/opencode-go/v1/messages", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        max_tokens: 128,
+        messages: [{ role: "user", content: "hello" }],
+        model: "hy4-preview",
+        stream: true,
+      }),
+    })
+
+    expect(response.status).toBe(200)
+    const events = parseSseData(await response.text())
+    const eventTypes = events.map((event) => event.type)
+
+    expect(eventTypes).toContain("message_start")
+    expect(eventTypes).toContain("message_stop")
+
+    const blockStarts = events.filter(
+      (event) => event.type === "content_block_start",
+    )
+    expect(
+      blockStarts.map(
+        (event) => (event.content_block as Record<string, unknown>).type,
+      ),
+    ).toEqual(["thinking", "text"])
+
+    const thinkingDeltas = events.filter(
+      (event) =>
+        event.type === "content_block_delta"
+        && (event.delta as Record<string, unknown>).type === "thinking_delta",
+    )
+    expect(thinkingDeltas).toHaveLength(1)
+    expect((thinkingDeltas[0].delta as Record<string, unknown>).thinking).toBe(
+      "thinking...",
+    )
+
+    const textDeltas = events.filter(
+      (event) =>
+        event.type === "content_block_delta"
+        && (event.delta as Record<string, unknown>).type === "text_delta",
+    )
+    expect(textDeltas).toHaveLength(1)
+    expect((textDeltas[0].delta as Record<string, unknown>).text).toBe("answer")
+  })
+
+  test("translates non-stream reasoning message to an Anthropic thinking block", async () => {
+    useOpencodeGoProvider()
+    fetchMock.mockImplementationOnce(() =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({
+            id: "gen-1788267775",
+            object: "chat.completion",
+            created: 1788267775,
+            model: "hy4-preview",
+            choices: [
+              {
+                index: 0,
+                message: {
+                  role: "assistant",
+                  reasoning: "thinking text",
+                  content: "answer text",
+                },
+                finish_reason: "stop",
+                logprobs: null,
+              },
+            ],
+            usage: {
+              prompt_tokens: 8,
+              completion_tokens: 2,
+              total_tokens: 10,
+            },
+          }),
+          {
+            headers: {
+              "content-type": "application/json",
+            },
+          },
+        ),
+      ),
+    )
+
+    const app = createApp()
+    const response = await app.request("/opencode-go/v1/messages", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        max_tokens: 128,
+        messages: [{ role: "user", content: "hello" }],
+        model: "hy4-preview",
+      }),
+    })
+
+    expect(response.status).toBe(200)
+    const json = (await response.json()) as Record<string, unknown>
+    expect(json.content).toEqual([
+      {
+        type: "thinking",
+        thinking: "thinking text",
+        signature: "",
+      },
+      {
+        type: "text",
+        text: "answer text",
+      },
+    ])
+  })
+
+  test("sends assistant thinking history with the reasoning field", async () => {
+    useOpencodeGoProvider()
+    const app = createApp()
+    const response = await app.request("/opencode-go/v1/messages", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        max_tokens: 128,
+        messages: [
+          {
+            role: "user",
+            content: "first",
+          },
+          {
+            role: "assistant",
+            content: [
+              {
+                type: "thinking",
+                thinking: "previous thinking",
+                signature: "",
+              },
+              {
+                type: "text",
+                text: "previous answer",
+              },
+            ],
+          },
+          {
+            role: "user",
+            content: "continue",
+          },
+        ],
+        model: "hy4-preview",
+      }),
+    })
+
+    expect(response.status).toBe(200)
+    const init = fetchMock.mock.calls[0][1] as RequestInit
+    const body = JSON.parse(init.body as string) as {
+      messages: Array<Record<string, unknown>>
+    }
+    expect(body.messages[1]).toMatchObject({
+      reasoning: "previous thinking",
+      role: "assistant",
+    })
+    expect(body.messages[1]).not.toHaveProperty("reasoning_content")
+    expect(body.messages[1]).not.toHaveProperty("reasoning_text")
+    expect(body.messages[1]).not.toHaveProperty("reasoning_opaque")
+  })
+
+  test("omits the reasoning field for opencode-go models without the flag", async () => {
+    useOpencodeGoProvider()
+    const app = createApp()
+    const response = await app.request("/opencode-go/v1/messages", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        max_tokens: 128,
+        messages: [
+          {
+            role: "assistant",
+            content: [
+              {
+                type: "thinking",
+                thinking: "previous thinking",
+                signature: "",
+              },
+              {
+                type: "text",
+                text: "previous answer",
+              },
+            ],
+          },
+          {
+            role: "user",
+            content: "continue",
+          },
+        ],
+        model: "glm-5.2",
+      }),
+    })
+
+    expect(response.status).toBe(200)
+    const init = fetchMock.mock.calls[0][1] as RequestInit
+    const body = JSON.parse(init.body as string) as {
+      messages: Array<Record<string, unknown>>
+    }
+    expect(body.messages[0]).toMatchObject({
+      reasoning_content: "previous thinking",
+      role: "assistant",
+    })
+    expect(body.messages[0]).not.toHaveProperty("reasoning")
+  })
+
+  test("sends the reasoning field when enabled in custom model config", async () => {
+    providerConfig = {
+      ...providerConfig,
+      models: {
+        "qwen-plus": {
+          reasoningField: "reasoning",
+          toolContentSupportType: [],
+        },
+      },
+    } as ResolvedProviderConfig
+
+    const app = createApp()
+    const response = await app.request("/dash/v1/messages", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        max_tokens: 128,
+        messages: [
+          {
+            role: "assistant",
+            content: [
+              {
+                type: "thinking",
+                thinking: "previous thinking",
+                signature: "",
+              },
+              {
+                type: "text",
+                text: "previous answer",
+              },
+            ],
+          },
+          {
+            role: "user",
+            content: "continue",
+          },
+        ],
+        model: "qwen-plus",
+      }),
+    })
+
+    expect(response.status).toBe(200)
+    const init = fetchMock.mock.calls[0][1] as RequestInit
+    const body = JSON.parse(init.body as string) as {
+      messages: Array<Record<string, unknown>>
+    }
+    expect(body.messages[0]).toMatchObject({
+      reasoning: "previous thinking",
+      role: "assistant",
+    })
+    expect(body.messages[0]).not.toHaveProperty("reasoning_content")
   })
 })
 

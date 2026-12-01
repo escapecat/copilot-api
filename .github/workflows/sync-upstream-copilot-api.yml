@@ -1,0 +1,135 @@
+name: Sync upstream copilot-api
+
+on:
+  schedule:
+    - cron: "15 1 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: sync-upstream-copilot-api
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'escapecat/copilot-api'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: gc2cc/stable
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.23.4"
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+
+      - name: Check latest upstream stable release
+        id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          current_full=$(node -p "require('./package.json').version")
+          current_base="${current_full%%-*}"
+          upstream_tag=$(gh api repos/caozhiyuan/copilot-api/releases/latest --jq '.tag_name')
+          if [[ ! "$upstream_tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "Unexpected upstream release tag: $upstream_tag"
+            exit 1
+          fi
+          upstream_ver="${BASH_REMATCH[1]}"
+          newer=$(node -e "
+            const a = process.argv[1].split('.').map(Number);
+            const b = process.argv[2].split('.').map(Number);
+            for (let i = 0; i < 3; i++) {
+              if (b[i] !== a[i]) { console.log(b[i] > a[i] ? 'true' : 'false'); process.exit(0); }
+            }
+            console.log('false');
+          " "$current_base" "$upstream_ver")
+          echo "current_full=$current_full" >> "$GITHUB_OUTPUT"
+          echo "current_base=$current_base" >> "$GITHUB_OUTPUT"
+          echo "upstream_tag=$upstream_tag" >> "$GITHUB_OUTPUT"
+          echo "upstream_ver=$upstream_ver" >> "$GITHUB_OUTPUT"
+          echo "newer=$newer" >> "$GITHUB_OUTPUT"
+          echo "Current: $current_full (base $current_base), upstream: $upstream_tag, newer: $newer"
+
+      - name: Merge upstream and open PR (or report conflict)
+        if: steps.check.outputs.newer == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          upstream_tag="${{ steps.check.outputs.upstream_tag }}"
+          upstream_ver="${{ steps.check.outputs.upstream_ver }}"
+          current_full="${{ steps.check.outputs.current_full }}"
+          target_version="${upstream_ver}-gc2cc.1"
+          branch="automation/upstream-${upstream_tag}"
+
+          git remote add upstream https://github.com/caozhiyuan/copilot-api.git 2>/dev/null || true
+          git fetch upstream "refs/tags/${upstream_tag}:refs/tags/${upstream_tag}"
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git checkout -B "$branch" origin/gc2cc/stable
+
+          open_conflict_issue() {
+            local reason="$1"
+            local title="Upstream copilot-api ${upstream_tag} requires manual merge into gc2cc/stable"
+            local existing
+            existing=$(gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty')
+            local body="Upstream release caozhiyuan/copilot-api@${upstream_tag} is newer than gc2cc/stable (${current_full}), but automated merge/validation did not finish cleanly: ${reason}. Please merge ${upstream_tag} into gc2cc/stable, preserve responses-image-budget.ts, and publish gc2cc-v${target_version}."
+            if [ -n "$existing" ]; then
+              gh issue comment "$existing" --body "$body"
+            else
+              gh issue create --title "$title" --body "$body"
+            fi
+          }
+
+          if ! git merge --no-commit --no-ff "$upstream_tag"; then
+            conflicts=$(git diff --name-only --diff-filter=U)
+            if [ "$conflicts" = "package.json" ]; then
+              git checkout --theirs package.json
+            else
+              git merge --abort || true
+              open_conflict_issue "Merge conflicts in: $(echo "$conflicts" | tr '\n' ' ')"
+              exit 0
+            fi
+          fi
+
+          node -e "
+            const fs = require('fs');
+            const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+            pkg.version = process.argv[1];
+            fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
+          " "$target_version"
+
+          sed -i "s/Upstream baseline [0-9]\+\.[0-9]\+\.[0-9]\+/Upstream baseline ${upstream_ver}/g" .github/workflows/gc2cc-release.yml
+          sed -i "s/v[0-9]\+\.[0-9]\+\.[0-9]\+/${upstream_tag}/g" docs/gc2cc-image-budget.md
+
+          if ! (bun install --frozen-lockfile && (cd desktop && bun install --frozen-lockfile) && bun run lint:all && bun run typecheck && (cd desktop && bun run typecheck) && bun test --isolate tests desktop/tests plugin && bun run build); then
+            open_conflict_issue "Automated lint/typecheck/tests/build failed after merging ${upstream_tag}."
+            exit 0
+          fi
+
+          git add -A
+          git commit -m "chore: sync upstream copilot-api ${upstream_tag} (${target_version})"
+          git push --force-with-lease origin "HEAD:${branch}"
+
+          pr_num=$(gh pr list --head "$branch" --base gc2cc/stable --state open --json number --jq '.[0].number // empty')
+          if [ -z "$pr_num" ]; then
+            gh pr create --base gc2cc/stable --head "$branch" \
+              --title "chore: sync upstream copilot-api ${upstream_tag} (${target_version})" \
+              --body "Automated upstream sync from caozhiyuan/copilot-api@${upstream_tag} onto gc2cc/stable while preserving gc2cc historical-image budget. Current: ${current_full}, Target: ${target_version}. Automated CI passed. Merging triggers gc2cc-release.yml to publish immutable gc2cc-v${target_version}."
+            pr_num=$(gh pr list --head "$branch" --base gc2cc/stable --state open --json number --jq '.[0].number // empty')
+          fi
+          if [ -n "$pr_num" ]; then
+            echo '{"reviewers":["escapecat"]}' | gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr_num}/requested_reviewers" --method POST --input - || true
+          fi

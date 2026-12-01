@@ -1,12 +1,18 @@
-import { describe, expect, test } from "bun:test"
+import { describe, expect, spyOn, test } from "bun:test"
 
-import type { AnthropicResponse } from "~/lib/types/anthropic"
+import type {
+  AnthropicMessagesPayload,
+  AnthropicResponse,
+  AnthropicTextBlock,
+} from "~/lib/types/anthropic"
 import type {
   ResponsesPayload,
   ResponseStreamEvent,
 } from "~/lib/types/responses"
-import { requestContext } from "~/lib/request-context"
+import { requestContext } from "~/lib/http/request-context"
 import {
+  buildOutputFormatInstruction,
+  createMessagesBackedResponsesResult,
   decodeMessagesCompaction,
   encodeMessagesCompaction,
   MESSAGES_COMPACTION_PREFIX,
@@ -19,6 +25,8 @@ import {
   responsesResultToStreamEvents,
   translateMessagesStream,
 } from "~/routes/responses/messages-stream-translation"
+import { translateAnthropicMessagesToResponsesPayload } from "~/routes/messages/responses-translation"
+import { translateToOpenAI } from "~/routes/messages/completions-translation"
 
 const translate = (
   payload: Omit<ResponsesPayload, "model">,
@@ -32,6 +40,19 @@ const translate = (
 const translateWithTips = (payload: Omit<ResponsesPayload, "model">) =>
   translate(payload, { toolCallTips: true })
 
+const trailingUserMessageText = (
+  translation: ReturnType<typeof translate>,
+): string => {
+  const lastMessage = translation.messagesPayload.messages.at(-1)
+  expect(lastMessage?.role).toBe("user")
+  if (!lastMessage || !Array.isArray(lastMessage.content)) {
+    throw new Error("Expected the trailing message to carry block content")
+  }
+  return lastMessage.content
+    .map((block) => ("text" in block ? block.text : ""))
+    .join("")
+}
+
 const expectCanonicalBase64 = (value: string | undefined) => {
   expect(value).toBeTruthy()
   if (!value) return
@@ -39,6 +60,18 @@ const expectCanonicalBase64 = (value: string | undefined) => {
 }
 
 describe("Responses Lite to Messages translation", () => {
+  test("includes yielded execution resume guidance in tool call tips", () => {
+    expect(MESSAGES_TOOL_CALL_TIPS).toContain(
+      "- Yielded execution is not truncated output. Resume a running `cell_id` with `functions.wait` (tool name: `wait`), and a live `session_id` with `tools.write_stdin`, until the command reaches a terminal result.",
+    )
+  })
+
+  test("includes aborted exec retry guidance in tool call tips", () => {
+    expect(MESSAGES_TOOL_CALL_TIPS).toContain(
+      "- If `functions.exec` returns `aborted`, retry at most 3 times. After 3 failures, terminate immediately and inform the user that `functions.exec` is unavailable.",
+    )
+  })
+
   test("prefers request session affinity for metadata user id", () => {
     const result = requestContext.run(
       {
@@ -156,7 +189,7 @@ describe("Responses Lite to Messages translation", () => {
     ])
   })
 
-  test("adds ephemeral cache_control to the last system block and the last message tail", () => {
+  test("adds ephemeral cache_control to the last system block and the tail block of the last user message", () => {
     const result = translateWithTips({
       instructions: "Base instructions",
       input: [
@@ -210,6 +243,166 @@ describe("Responses Lite to Messages translation", () => {
     ])
   })
 
+  test("skips tool call tips when the request exposes exec_command", () => {
+    const result = translateWithTips({
+      instructions: "Base instructions",
+      input: "Hello",
+      tools: [
+        {
+          type: "function",
+          name: "exec_command",
+          parameters: null,
+          strict: null,
+        },
+      ],
+    })
+
+    expect(result.messagesPayload.system).toEqual([
+      {
+        type: "text",
+        text: "Base instructions",
+        cache_control: { type: "ephemeral" },
+      },
+    ])
+  })
+
+  test("skips tool call tips when a namespace exposes exec_command", () => {
+    const result = translateWithTips({
+      instructions: "Base instructions",
+      input: "Hello",
+      tools: [
+        {
+          type: "namespace",
+          name: "functions",
+          tools: [
+            { type: "function", name: "exec", parameters: null, strict: null },
+            {
+              type: "function",
+              name: "exec_command",
+              parameters: null,
+              strict: null,
+            },
+          ],
+        },
+      ],
+    })
+
+    expect(result.messagesPayload.system).toEqual([
+      {
+        type: "text",
+        text: "Base instructions",
+        cache_control: { type: "ephemeral" },
+      },
+    ])
+  })
+
+  test("keeps tool call tips when only the code-mode exec tool exists", () => {
+    const result = translateWithTips({
+      input: "Hello",
+      tools: [
+        {
+          type: "namespace",
+          name: "functions",
+          tools: [
+            { type: "function", name: "exec", parameters: null, strict: null },
+          ],
+        },
+      ],
+    })
+
+    expect(result.messagesPayload.system).toEqual([
+      {
+        type: "text",
+        text: MESSAGES_TOOL_CALL_TIPS,
+        cache_control: { type: "ephemeral" },
+      },
+    ])
+  })
+
+  test("skips tool call tips when additional_tools exposes exec_command", () => {
+    const result = translateWithTips({
+      instructions: "Base instructions",
+      input: [
+        {
+          role: "developer",
+          tools: [
+            {
+              type: "function",
+              name: "exec_command",
+              parameters: null,
+              strict: null,
+            },
+          ],
+          type: "additional_tools",
+        },
+        { role: "user", content: "Hello" },
+      ],
+    })
+
+    expect(result.messagesPayload.system).toEqual([
+      {
+        type: "text",
+        text: "Base instructions",
+        cache_control: { type: "ephemeral" },
+      },
+    ])
+  })
+
+  test.each([undefined, "Base instructions"])(
+    "adds Promise.allSettled guidance when parallel tool calls are disabled with instructions %j",
+    (instructions) => {
+      const result = translateWithTips({
+        instructions,
+        input: "Hello",
+        parallel_tool_calls: false,
+      })
+
+      expect(Array.isArray(result.messagesPayload.system)).toBe(true)
+      const system = result.messagesPayload.system as Array<AnthropicTextBlock>
+      expect(system).toHaveLength(1)
+      expect(system[0].text).toContain(MESSAGES_TOOL_CALL_TIPS)
+      expect(system[0].text).toContain(
+        "Parallel tool calls are disabled for this request.",
+      )
+      expect(system[0].text).toContain(
+        'await Promise.allSettled([tools.exec_command({cmd: "git status --short"})])',
+      )
+      expect(system[0].text).toContain(
+        "]); for (const result of results) text(",
+      )
+      expect(system[0].text).toContain('result.status === "fulfilled"')
+      expect(system[0].text).toContain("{error: String(result.reason)}")
+      expect(system[0].text).toContain("text(JSON.stringify(result.status")
+      expect(system[0].text).not.toContain("```")
+      expect(system[0]).toHaveProperty("cache_control", { type: "ephemeral" })
+      if (instructions) expect(system[0].text).toContain(instructions)
+    },
+  )
+
+  test.each([true, undefined, null])(
+    "omits Promise.allSettled guidance for parallel_tool_calls %j",
+    (parallelToolCalls) => {
+      const result = translateWithTips({
+        input: "Hello",
+        parallel_tool_calls: parallelToolCalls,
+      })
+
+      expect(result.messagesPayload.system).toEqual([
+        {
+          type: "text",
+          text: MESSAGES_TOOL_CALL_TIPS,
+          cache_control: { type: "ephemeral" },
+        },
+      ])
+    },
+  )
+
+  test("omits batching guidance when tool call tips are disabled", () => {
+    const result = translate({ input: "Hello", parallel_tool_calls: false })
+
+    expect(result.messagesPayload.system).toBeUndefined()
+  })
+
   test("omits tool call tips unless enabled", () => {
     const result = translate({
       instructions: "Base instructions",
@@ -250,7 +443,7 @@ describe("Responses Lite to Messages translation", () => {
     ])
   })
 
-  test("does not mark a trailing thinking block with cache_control", () => {
+  test("marks the final user message even when a thinking block trails", () => {
     const result = translate({
       input: [
         { role: "user", content: "What is 2 + 2?", type: "message" },
@@ -264,7 +457,16 @@ describe("Responses Lite to Messages translation", () => {
     })
 
     expect(result.messagesPayload.messages).toEqual([
-      { role: "user", content: "What is 2 + 2?" },
+      {
+        role: "user",
+        content: [
+          {
+            type: "text",
+            text: "What is 2 + 2?",
+            cache_control: { type: "ephemeral" },
+          },
+        ],
+      },
       {
         role: "assistant",
         content: [
@@ -445,6 +647,337 @@ describe("Responses Lite to Messages translation", () => {
     expect(decodeMessagesCompaction("not base64")).toBeNull()
   })
 
+  test.each(["A", "0", "中文", "🙂"])(
+    "recognizes the Base64 prefix with summary %s",
+    (summary) => {
+      expect(decodeMessagesCompaction(encodeMessagesCompaction(summary))).toBe(
+        summary,
+      )
+    },
+  )
+
+  test("skips decoding content without a Messages compaction prefix", () => {
+    const values = [
+      "",
+      "native-ciphertext",
+      Buffer.from("native encrypted content").toString("base64"),
+    ]
+    const fromSpy = spyOn(Buffer, "from")
+
+    try {
+      for (const value of values) {
+        expect(decodeMessagesCompaction(value)).toBeNull()
+      }
+      expect(fromSpy).not.toHaveBeenCalled()
+    } finally {
+      fromSpy.mockRestore()
+    }
+  })
+
+  test("still validates the complete decoded prefix and canonical Base64", () => {
+    const wrongPrefix = MESSAGES_COMPACTION_PREFIX.replace(":v1:", ":v2:")
+    const wrongPayload = Buffer.from(`${wrongPrefix}QQ`).toString("base64")
+
+    expect(decodeMessagesCompaction(wrongPayload)).toBeNull()
+    expect(
+      decodeMessagesCompaction(`${encodeMessagesCompaction("handoff")}\n`),
+    ).toBeNull()
+    expect(decodeMessagesCompaction(encodeMessagesCompaction(""))).toBeNull()
+  })
+
+  test("removes built-in web search while preserving other top-level tools", () => {
+    const tools: NonNullable<ResponsesPayload["tools"]> = [
+      { type: "function", name: "web_search", parameters: null, strict: null },
+      { type: "custom", name: "apply_patch" },
+      {
+        type: "namespace",
+        name: "web_search",
+        tools: [
+          { type: "function", name: "run", parameters: null, strict: null },
+        ],
+      },
+    ]
+    const result = translate({
+      input: "Hello",
+      tools: [{ type: "web_search" }, ...tools],
+    })
+
+    expect(result.originalPayload.tools).toEqual(tools)
+    expect(result.messagesPayload.tools?.map((tool) => tool.name)).toEqual([
+      "web_search",
+      "apply_patch",
+      "web_search__run",
+    ])
+  })
+
+  test("omits Messages tools and tool choice after removing the only tool", () => {
+    const result = translate({
+      input: "Hello",
+      tools: [{ type: "web_search" }],
+      tool_choice: "required",
+    })
+
+    expect(result.originalPayload.tools).toEqual([])
+    expect(result.originalPayload.tool_choice).toBe("required")
+    expect(result.messagesPayload.tools).toBeUndefined()
+    expect(result.messagesPayload.tool_choice).toBeUndefined()
+  })
+
+  test("still rejects web search tools in input.additional_tools", () => {
+    const payload: ResponsesPayload = {
+      model: "claude-sonnet-4.6",
+      input: [
+        {
+          role: "developer",
+          type: "additional_tools",
+          tools: [{ type: "web_search" }],
+        },
+        { role: "user", type: "message", content: "Hello" },
+      ],
+      tools: [{ type: "web_search" }],
+    }
+    const originalInput = structuredClone(payload.input)
+
+    expect(() =>
+      translateResponsesToMessages(payload, { model: payload.model }),
+    ).toThrow("does not support tool 'web_search'")
+    expect(payload.tools).toEqual([])
+    expect(payload.input).toEqual(originalInput)
+  })
+
+  test("omits tool_choice without registered tools and preserves the request", () => {
+    const choices: Array<NonNullable<ResponsesPayload["tool_choice"]>> = [
+      "auto",
+      "none",
+      "required",
+      { type: "function", name: "getWeather" },
+      { type: "custom", name: "apply_patch" },
+    ]
+
+    for (const tools of [undefined, null, []]) {
+      for (const toolChoice of choices) {
+        const payload: ResponsesPayload = {
+          model: "claude-sonnet-4.6",
+          input: "Hello",
+          tools,
+          tool_choice: toolChoice,
+        }
+        const result = translateResponsesToMessages(payload, {
+          model: payload.model,
+        })
+
+        expect(result.messagesPayload.tools).toBeUndefined()
+        expect(result.messagesPayload.tool_choice).toBeUndefined()
+        expect(
+          JSON.parse(JSON.stringify(result.messagesPayload)),
+        ).not.toHaveProperty("tool_choice")
+        expect(payload.tool_choice).toEqual(toolChoice)
+        expect(result.originalPayload.tool_choice).toEqual(toolChoice)
+      }
+    }
+  })
+
+  test("preserves the original tool choice in Responses results without tools", () => {
+    const translation = translate({ input: "Hello", tool_choice: "none" })
+    const result = createMessagesBackedResponsesResult({
+      context: translation,
+      id: "resp_no_tools",
+      output: [],
+      outputText: "",
+      status: "completed",
+    })
+
+    expect(result.tool_choice).toBe("none")
+  })
+
+  test.each([false, true])(
+    "preserves parallel_tool_calls %j through serialized Messages requests",
+    (parallelToolCalls) => {
+      for (const toolChoice of [
+        undefined,
+        "auto",
+        "required",
+        { type: "function", name: "getWeather" },
+        { type: "custom", name: "apply_patch" },
+      ] as const) {
+        const translation = translate({
+          input: "Check the weather",
+          tools: [
+            { type: "function", name: "getWeather", parameters: null },
+            { type: "custom", name: "apply_patch" },
+          ],
+          tool_choice: toolChoice,
+          parallel_tool_calls: parallelToolCalls,
+        })
+        const messagesPayload = JSON.parse(
+          JSON.stringify(translation.messagesPayload),
+        ) as AnthropicMessagesPayload
+
+        expect(messagesPayload.tool_choice?.disable_parallel_tool_use).toBe(
+          !parallelToolCalls,
+        )
+        if (toolChoice && typeof toolChoice === "object") {
+          expect(messagesPayload.tool_choice?.name).toBe(toolChoice.name)
+        } else {
+          expect(messagesPayload.tool_choice?.type).toBe(
+            toolChoice === "required" ? "any" : "auto",
+          )
+        }
+        expect(
+          translateAnthropicMessagesToResponsesPayload(messagesPayload)
+            .parallel_tool_calls,
+        ).toBe(parallelToolCalls)
+      }
+    },
+  )
+
+  test.each([undefined, null])(
+    "leaves the default parallel tool behavior unchanged for %j",
+    (parallelToolCalls) => {
+      const translation = translate({
+        input: "Check the weather",
+        tools: [{ type: "function", name: "getWeather", parameters: null }],
+        parallel_tool_calls: parallelToolCalls,
+      })
+
+      expect(translation.messagesPayload.tool_choice).toBeUndefined()
+      expect(
+        translateAnthropicMessagesToResponsesPayload(
+          translation.messagesPayload,
+        ).parallel_tool_calls,
+      ).toBe(true)
+    },
+  )
+
+  test("does not add parallel tool settings when tools cannot be called", () => {
+    const withoutTools = translate({
+      input: "Hello",
+      parallel_tool_calls: false,
+    })
+    const withoutToolUse = translate({
+      input: "Hello",
+      tools: [{ type: "function", name: "getWeather", parameters: null }],
+      tool_choice: "none",
+      parallel_tool_calls: false,
+    })
+
+    expect(withoutTools.messagesPayload.tool_choice).toBeUndefined()
+    expect(withoutToolUse.messagesPayload.tool_choice).toEqual({ type: "none" })
+  })
+
+  test.each([false, true])(
+    "preserves parallel_tool_calls %j through Chat Completions translation",
+    (parallelToolCalls) => {
+      const translation = translate({
+        input: "Check the weather",
+        tools: [{ type: "function", name: "getWeather", parameters: null }],
+        parallel_tool_calls: parallelToolCalls,
+      })
+      const openAIPayload = translateToOpenAI(translation.messagesPayload)
+
+      expect(openAIPayload.parallel_tool_calls).toBe(parallelToolCalls)
+      expect(Object.hasOwn(openAIPayload, "parallel_tool_calls")).toBe(true)
+    },
+  )
+
+  test("keeps named tool choices for top-level tools", () => {
+    const result = translate({
+      input: "Check the weather",
+      tools: [{ type: "function", name: "getWeather", parameters: null }],
+      tool_choice: { type: "function", name: "getWeather" },
+    })
+
+    expect(result.messagesPayload.tool_choice).toEqual({
+      type: "tool",
+      name: "getWeather",
+    })
+  })
+
+  test("keeps required and disabled choices for input tools with empty top-level tools", () => {
+    for (const toolChoice of ["required", "none"] as const) {
+      const result = translate({
+        input: [
+          {
+            role: "developer",
+            type: "additional_tools",
+            tools: [{ type: "custom", name: "apply_patch" }],
+          },
+          { role: "user", content: "Update the file", type: "message" },
+        ],
+        tools: [],
+        tool_choice: toolChoice,
+      })
+
+      expect(result.messagesPayload.tools?.[0]?.name).toBe("apply_patch")
+      expect(result.messagesPayload.tool_choice).toEqual({
+        type: toolChoice === "required" ? "any" : "none",
+      })
+    }
+  })
+
+  test.each([
+    { model: "claude-sonnet-4.6", strict: false },
+    { model: "claude-opus-4-6", strict: false },
+    { model: "anthropic/claude-sonnet-4.6", strict: false },
+    { model: "custom/vendor-Claude-model", strict: false },
+    { model: "glm-5.3-flash", strict: true },
+    { model: "custom/glm-5.3-flash", strict: true },
+    { model: "claude-relay/glm-5.3-flash", strict: true },
+  ])("sets custom tool strictness for target $model", ({ model, strict }) => {
+    const result = translateResponsesToMessages(
+      {
+        model: strict ? "claude-sonnet-4.6" : "public-alias",
+        input: [
+          {
+            role: "developer",
+            type: "additional_tools",
+            tools: [
+              { type: "custom", name: "input_patch" },
+              {
+                type: "namespace",
+                name: "input_tools",
+                tools: [{ type: "custom", name: "apply_patch" }],
+              },
+            ],
+          },
+          { role: "user", type: "message", content: "Update the file" },
+        ],
+        tools: [
+          { type: "custom", name: "apply_patch" },
+          {
+            type: "namespace",
+            name: "workspace",
+            tools: [
+              {
+                type: "namespace",
+                name: "files",
+                tools: [{ type: "custom", name: "apply_patch" }],
+              },
+            ],
+          },
+          { type: "function", name: "getWeather", parameters: null },
+        ],
+      },
+      { model },
+    )
+    const tools = result.messagesPayload.tools
+
+    expect(tools?.map((tool) => tool.name)).toEqual([
+      "apply_patch",
+      "workspace_files__apply_patch",
+      "getWeather",
+      "input_patch",
+      "input_tools__apply_patch",
+    ])
+    for (const tool of tools ?? []) {
+      if (strict && tool.name !== "getWeather") {
+        expect(tool).toHaveProperty("strict", true)
+      } else {
+        expect(tool).not.toHaveProperty("strict")
+      }
+    }
+  })
+
   test("loads custom tools from input.additional_tools", () => {
     const result = translate({
       input: [
@@ -476,7 +1009,6 @@ describe("Responses Lite to Messages translation", () => {
           required: ["input"],
           additionalProperties: false,
         },
-        strict: true,
       },
     ])
     expect(result.messagesPayload.tool_choice).toEqual({
@@ -495,6 +1027,310 @@ describe("Responses Lite to Messages translation", () => {
         ],
       },
     ])
+  })
+
+  test.each<[string, Record<string, unknown>, Record<string, unknown>]>([
+    [
+      "oneOf",
+      {
+        type: "object",
+        properties: {
+          code: { type: "string" },
+          completion_summary: { type: "string" },
+          timeout_ms: { type: "integer" },
+        },
+        additionalProperties: false,
+        oneOf: [
+          {
+            type: "object",
+            properties: {
+              code: { type: "string" },
+              timeout_ms: { type: "integer" },
+            },
+            required: ["code"],
+            additionalProperties: false,
+          },
+          {
+            type: "object",
+            properties: { completion_summary: { type: "string" } },
+            required: ["completion_summary"],
+            additionalProperties: false,
+          },
+        ],
+      },
+      {
+        type: "object",
+        properties: {
+          code: { type: "string" },
+          completion_summary: { type: "string" },
+          timeout_ms: { type: "integer" },
+        },
+        additionalProperties: false,
+      },
+    ],
+    [
+      "anyOf",
+      {
+        anyOf: [
+          {
+            type: "object",
+            properties: {
+              kind: { const: "file" },
+              path: { type: "string" },
+            },
+            required: ["kind", "path"],
+          },
+          {
+            type: "object",
+            properties: { kind: { const: "url" }, url: { type: "string" } },
+            required: ["kind", "url"],
+          },
+        ],
+      },
+      { type: "object" },
+    ],
+    [
+      "allOf",
+      {
+        type: "object",
+        properties: { path: { type: "string" } },
+        required: ["path"],
+        allOf: [
+          {
+            properties: { encoding: { type: "string" } },
+            required: ["encoding"],
+          },
+          { properties: { limit: { type: "integer" } } },
+        ],
+      },
+      {
+        type: "object",
+        properties: { path: { type: "string" } },
+        required: ["path"],
+      },
+    ],
+  ])(
+    "moves a top-level %s into the function tool description",
+    (key, parameters, inputSchema) => {
+      Object.freeze(parameters)
+      const result = translate({
+        input: "Run it",
+        tools: [
+          {
+            type: "function",
+            name: "js",
+            description: "Run JavaScript.",
+            parameters,
+            strict: false,
+          },
+        ],
+      })
+
+      expect(result.messagesPayload.tools?.[0]?.input_schema).toEqual(
+        inputSchema,
+      )
+      const description = result.messagesPayload.tools?.[0]?.description
+      const requirement =
+        key === "oneOf" ? "exactly one"
+        : key === "anyOf" ? "at least one"
+        : "all"
+      expect(description?.startsWith("Run JavaScript.\n\n")).toBe(true)
+      expect(description).toContain(`satisfy ${requirement} of`)
+      expect(description).toContain(`(${key})`)
+      expect(description).toContain(JSON.stringify(parameters[key]))
+    },
+  )
+
+  test("keeps $defs for $ref variants of a union-only schema", () => {
+    const $defs = {
+      FileTarget: {
+        type: "object",
+        properties: { path: { type: "string" } },
+        required: ["path"],
+      },
+      UrlTarget: {
+        type: "object",
+        properties: { url: { type: "string" } },
+        required: ["url"],
+      },
+    }
+    const anyOf = [
+      { $ref: "#/$defs/FileTarget" },
+      { $ref: "#/$defs/UrlTarget" },
+    ]
+    const result = translate({
+      input: "Run it",
+      tools: [
+        {
+          type: "function",
+          name: "open",
+          parameters: { $defs, anyOf },
+          strict: false,
+        },
+      ],
+    })
+
+    expect(result.messagesPayload.tools?.[0]?.input_schema).toEqual({
+      type: "object",
+      $defs,
+    })
+    expect(result.messagesPayload.tools?.[0]?.description).toContain(
+      JSON.stringify(anyOf),
+    )
+  })
+
+  test("preserves nested schema unions without adding a description", () => {
+    const parameters = {
+      type: "object",
+      properties: {
+        value: { oneOf: [{ type: "string" }, { type: "integer" }] },
+      },
+    }
+    const result = translate({
+      input: "Run it",
+      tools: [{ type: "function", name: "js", parameters }],
+    })
+
+    expect(result.messagesPayload.tools?.[0]?.input_schema).toBe(parameters)
+    expect(result.messagesPayload.tools?.[0]).not.toHaveProperty("description")
+  })
+
+  test.each([
+    { model: "custom/CLAUDE-sonnet-4.6", describeUnions: true },
+    { model: "openrouter/anthropic/claude-sonnet-4.6", describeUnions: true },
+    { model: "custom/ANTHROPIC/CLAUDE-sonnet-4.6", describeUnions: true },
+    { model: "openrouter/anthropic/glm-5.3-flash", describeUnions: false },
+    { model: "claude-relay/glm-5.3-flash", describeUnions: false },
+    { model: "custom/vendor-Claude-model", describeUnions: false },
+  ])(
+    "limits schema union descriptions to Claude-prefixed target $model",
+    ({ model, describeUnions }) => {
+      const parameters = {
+        oneOf: [
+          {
+            type: "object",
+            properties: { value: { type: "string" } },
+            required: ["value"],
+          },
+        ],
+      }
+      const result = translateResponsesToMessages(
+        {
+          model: describeUnions ? "public-alias" : "claude-sonnet-4.6",
+          input: "Run it",
+          tools: [{ type: "function", name: "js", parameters, strict: false }],
+        },
+        { model },
+      )
+
+      expect(result.messagesPayload.tools?.[0]?.input_schema).toEqual(
+        describeUnions ? { type: "object" } : parameters,
+      )
+      const description = result.messagesPayload.tools?.[0]?.description
+      if (describeUnions) {
+        expect(description?.startsWith("The complete arguments object")).toBe(
+          true,
+        )
+        expect(description).toContain("satisfy exactly one of")
+      } else {
+        expect(description).toBeUndefined()
+      }
+    },
+  )
+
+  test.each([undefined, null, ""])(
+    "reuses default tool aliases for historical namespace %j",
+    (namespace) => {
+      for (const collision of [false, true]) {
+        const result = translate({
+          tools:
+            collision ?
+              [{ type: "function", name: "exec", parameters: null }]
+            : [],
+          input: [
+            {
+              type: "additional_tools",
+              role: "developer",
+              tools: [
+                {
+                  type: "namespace",
+                  name: "functions",
+                  tools: [{ type: "custom", name: "exec" }],
+                },
+                {
+                  type: "namespace",
+                  name: "sandbox",
+                  tools: [{ type: "custom", name: "exec" }],
+                },
+              ],
+            },
+            { role: "user", content: "Run it" },
+            {
+              type: "custom_tool_call",
+              call_id: "call-exec",
+              name: "exec",
+              namespace,
+              input: "text(1)",
+            },
+            {
+              type: "custom_tool_call_output",
+              call_id: "call-exec",
+              output: "1",
+            },
+          ],
+          tool_choice: { type: "custom", name: "exec" },
+        })
+        const alias = result.messagesPayload.tools?.at(-2)?.name
+        if (collision) expect(alias).toMatch(/^tool_/u)
+        else expect(alias).toBe("exec")
+        expect(result.messagesPayload.tools?.at(-1)?.name).toBe("sandbox__exec")
+        expect(result.messagesPayload.messages[1]).toMatchObject({
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "call-exec",
+              name: alias,
+              input: { input: "text(1)" },
+            },
+          ],
+        })
+        expect(result.messagesPayload.tool_choice).toEqual({
+          type: "tool",
+          name: alias,
+        })
+      }
+    },
+  )
+
+  test("does not infer a non-default namespace from bare tool history or choice", () => {
+    const payload = {
+      tools: [
+        {
+          type: "namespace",
+          name: "sandbox",
+          tools: [{ type: "custom", name: "exec" }],
+        },
+      ],
+      input: [
+        {
+          type: "custom_tool_call",
+          call_id: "call-exec",
+          name: "exec",
+          input: "text(1)",
+        },
+      ],
+    }
+    const result = translate(payload)
+    expect(result.messagesPayload.tools?.map((tool) => tool.name)).toEqual([
+      "sandbox__exec",
+    ])
+    expect(result.messagesPayload.messages[0]).toMatchObject({
+      content: [{ name: "exec" }],
+    })
+    expect(() =>
+      translate({ ...payload, tool_choice: { type: "custom", name: "exec" } }),
+    ).toThrow("tool_choice references unknown")
   })
 
   test("does not synthesize tools from undeclared tool call history", () => {
@@ -525,7 +1361,45 @@ describe("Responses Lite to Messages translation", () => {
             input: {
               path: "D:\\bud\\copilot-api\\docs\\screenshots\\desktop-dashboard.png",
             },
+          },
+        ],
+      },
+    ])
+  })
+
+  test("marks the last user message when the conversation ends with an assistant tool call", () => {
+    const result = translate({
+      input: [
+        { role: "user", content: "Show the dashboard", type: "message" },
+        {
+          type: "function_call",
+          call_id: "call_00_ET_DM1gjjhO7owedlK9BQF94440",
+          name: "functions__view_image",
+          arguments: JSON.stringify({ path: "dashboard.png" }),
+          status: "completed",
+        },
+      ],
+    })
+
+    expect(result.messagesPayload.messages).toEqual([
+      {
+        role: "user",
+        content: [
+          {
+            type: "text",
+            text: "Show the dashboard",
             cache_control: { type: "ephemeral" },
+          },
+        ],
+      },
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "tool_use",
+            id: "call_00_ET_DM1gjjhO7owedlK9BQF94440",
+            name: "functions__view_image",
+            input: { path: "dashboard.png" },
           },
         ],
       },
@@ -577,7 +1451,55 @@ describe("Responses Lite to Messages translation", () => {
     ])
   })
 
-  test("restores namespace on Responses function calls", () => {
+  test("keeps an empty thinking text for reasoning items without a summary", () => {
+    const result = translate({
+      input: [
+        { role: "user", content: "What is 2 + 2?", type: "message" },
+        {
+          id: "reasoning-1",
+          type: "reasoning",
+          summary: [],
+          encrypted_content: "reasoning-signature",
+        },
+      ],
+    })
+
+    expect(result.messagesPayload.messages).toEqual([
+      {
+        role: "user",
+        content: [
+          {
+            type: "text",
+            text: "What is 2 + 2?",
+            cache_control: { type: "ephemeral" },
+          },
+        ],
+      },
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "thinking",
+            thinking: "",
+            signature: "reasoning-signature",
+          },
+        ],
+      },
+    ])
+  })
+
+  test.each<[string, string, Record<string, unknown>]>([
+    ["workspace", "read_file", { path: "README.md" }],
+    ["multi_agent_v1", "spawn_agent", { message: "Review the code" }],
+    [
+      "multi_agent_v1",
+      "send_input",
+      { target: "agent-1", message: "Continue" },
+    ],
+    ["multi_agent_v1", "wait_agent", { targets: ["agent-1"] }],
+    ["multi_agent_v1", "close_agent", { target: "agent-1" }],
+    ["multi_agent_v1", "resume_agent", { id: "agent-1" }],
+  ])("restores Responses function %s.%s", (namespace, name, args) => {
     const translation = translate({
       input: [
         {
@@ -585,15 +1507,15 @@ describe("Responses Lite to Messages translation", () => {
           tools: [
             {
               type: "namespace",
-              name: "workspace",
+              name: namespace,
               tools: [
                 {
                   type: "function",
-                  name: "read_file",
-                  description: "Read a workspace file",
+                  name,
+                  description: `Run ${namespace}.${name}`,
                   parameters: {
                     type: "object",
-                    properties: { path: { type: "string" } },
+                    additionalProperties: true,
                   },
                   strict: false,
                 },
@@ -606,7 +1528,7 @@ describe("Responses Lite to Messages translation", () => {
       ],
     })
     expect(translation.messagesPayload.tools?.[0]?.name).toBe(
-      "workspace__read_file",
+      `${namespace}__${name}`,
     )
 
     const response: AnthropicResponse = {
@@ -614,8 +1536,8 @@ describe("Responses Lite to Messages translation", () => {
         {
           type: "tool_use",
           id: "call-read",
-          name: "workspace__read_file",
-          input: { path: "README.md" },
+          name: `${namespace}__${name}`,
+          input: args,
         },
       ],
       id: "msg_namespace",
@@ -631,9 +1553,9 @@ describe("Responses Lite to Messages translation", () => {
     expect(result.output[0]).toMatchObject({
       type: "function_call",
       call_id: "call-read",
-      name: "read_file",
-      namespace: "workspace",
-      arguments: JSON.stringify({ path: "README.md" }),
+      name,
+      namespace,
+      arguments: JSON.stringify(args),
     })
   })
 
@@ -738,7 +1660,6 @@ describe("Responses Lite to Messages translation", () => {
           required: ["input"],
           additionalProperties: false,
         },
-        strict: true,
       },
     ])
     expect(result.messagesPayload.tool_choice).toEqual({ type: "auto" })
@@ -826,12 +1747,187 @@ describe("Responses Lite to Messages translation", () => {
     ).toEqual({ effort: "max" })
   })
 
-  test("translates an apply_patch tool use back to a custom tool call", () => {
+  test("appends a JSON schema instruction as the trailing user message", () => {
+    const translation = translate({
+      input: [{ role: "user", content: "Give me a title", type: "message" }],
+      text: {
+        format: {
+          type: "json_schema",
+          name: "codex_output_schema",
+          strict: true,
+          schema: {
+            type: "object",
+            properties: {
+              title: { type: "string", minLength: 1, maxLength: 36 },
+            },
+            required: ["title"],
+            additionalProperties: false,
+          },
+        },
+      },
+    })
+
+    const text = trailingUserMessageText(translation)
+    expect(text).toContain('"codex_output_schema"')
+    expect(text).toContain('"minLength": 1')
+    expect(text).toContain("Do not wrap the JSON")
+    expect(text).not.toContain("Do not call any tools")
+  })
+
+  test("preserves tool_choice for schema output with registered tools", () => {
+    for (const toolChoice of ["auto", "required"] as const) {
+      const translation = translate({
+        input: [{ role: "user", content: "Give me a title", type: "message" }],
+        tools: [{ type: "function", name: "getWeather", parameters: null }],
+        tool_choice: toolChoice,
+        text: {
+          format: {
+            type: "json_schema",
+            name: "codex_output_schema",
+            strict: true,
+            schema: {
+              type: "object",
+              properties: { title: { type: "string" } },
+              required: ["title"],
+              additionalProperties: false,
+            },
+          },
+        },
+      })
+
+      expect(translation.messagesPayload.tools).toHaveLength(1)
+      expect(translation.messagesPayload.tool_choice).toEqual({
+        type: toolChoice === "required" ? "any" : toolChoice,
+      })
+      const text = trailingUserMessageText(translation)
+      expect(text).toContain('"codex_output_schema"')
+      expect(text).not.toContain("Do not call any tools")
+    }
+  })
+
+  test("appends a JSON object instruction for json_object formats", () => {
+    const translation = translate({
+      input: "Give me a title",
+      text: { format: { type: "json_object" } },
+    })
+
+    const text = trailingUserMessageText(translation)
+    expect(text).toContain("Respond with a single JSON object.")
+    expect(text).not.toContain("Do not call any tools")
+    expect(text).not.toContain("JSON schema:")
+  })
+
+  test("keeps tool call tips when a text format is specified", () => {
+    for (const format of [
+      {
+        type: "json_schema",
+        name: "codex_output_schema",
+        schema: { type: "object" },
+      },
+      { type: "json_object" },
+      { type: "text" },
+    ] as const) {
+      const withFormat = translateWithTips({
+        input: "Give me a title",
+        tools: [{ type: "function", name: "getWeather", parameters: null }],
+        text: { format },
+      })
+
+      expect(JSON.stringify(withFormat.messagesPayload.system ?? "")).toContain(
+        "# Tool Call Tips",
+      )
+    }
+
+    const withoutFormat = translateWithTips({ input: "Give me a title" })
+    expect(
+      JSON.stringify(withoutFormat.messagesPayload.system ?? ""),
+    ).toContain("# Tool Call Tips")
+  })
+
+  test("builds instructions for JSON formats and ignores text formats", () => {
+    expect(
+      buildOutputFormatInstruction({
+        type: "json_schema",
+        name: "codex_output_schema",
+        schema: { type: "object" },
+      }),
+    ).toContain('"codex_output_schema"')
+    expect(
+      buildOutputFormatInstruction({
+        type: "json_object",
+      }),
+    ).toContain("Respond with a single JSON object.")
+    expect(buildOutputFormatInstruction({ type: "text" })).toBeNull()
+    expect(buildOutputFormatInstruction(null)).toBeNull()
+    expect(buildOutputFormatInstruction(undefined)).toBeNull()
+  })
+
+  test("keeps tools available for text formats without instructions", () => {
+    const plainText = translate({
+      input: "hello",
+      tools: [{ type: "function", name: "getWeather", parameters: null }],
+      tool_choice: "auto",
+      text: { format: { type: "text" } },
+    })
+    expect(plainText.messagesPayload.tools).toHaveLength(1)
+    expect(plainText.messagesPayload.tool_choice).toEqual({ type: "auto" })
+    expect(trailingUserMessageText(plainText)).toBe("hello")
+
+    const emptyFormat = translate({
+      input: "hello",
+      text: { format: null },
+    })
+    expect(emptyFormat.messagesPayload.messages).toHaveLength(1)
+    expect(emptyFormat.messagesPayload.tool_choice).toBeUndefined()
+
+    const noTextConfig = translate({ input: "hello" })
+    expect(noTextConfig.messagesPayload.messages).toHaveLength(1)
+  })
+
+  test("marks reasoning translated from a Messages response", () => {
+    const translation = translate({ input: "Explain the result" })
+    const result = translateAnthropicToResponses(
+      {
+        content: [
+          {
+            type: "thinking",
+            thinking: "Check the result.",
+            signature: "claude-signature",
+          },
+        ],
+        id: "msg_reasoning",
+        model: "claude-sonnet-4.6",
+        role: "assistant",
+        stop_reason: "end_turn",
+        stop_sequence: null,
+        type: "message",
+        usage: { input_tokens: 8, output_tokens: 3 },
+      },
+      translation,
+    )
+
+    expect(result.output[0]).toMatchObject({
+      type: "reasoning",
+      encrypted_content: "claude-signature",
+    })
+    expect(result.output[0]?.id?.endsWith("__a1")).toBe(true)
+  })
+
+  test.each([false, true])("restores custom calls %j", (namespaced) => {
     const translation = translate({
       input: [
         {
           role: "developer",
-          tools: [{ type: "custom", name: "apply_patch" }],
+          tools:
+            namespaced ?
+              [
+                {
+                  type: "namespace",
+                  name: "functions",
+                  tools: [{ type: "custom", name: "apply_patch" }],
+                },
+              ]
+            : [{ type: "custom", name: "apply_patch" }],
           type: "additional_tools",
         },
         { role: "user", content: "Patch it", type: "message" },
@@ -856,22 +1952,33 @@ describe("Responses Lite to Messages translation", () => {
     }
 
     const result = translateAnthropicToResponses(response, translation)
+    expect(result.output[0]?.id).toMatch(/^ctc_/)
     expect(result.output).toMatchObject([
       {
         type: "custom_tool_call",
         call_id: "call-1",
         name: "apply_patch",
         input: "*** Begin Patch",
+        ...(namespaced ? { namespace: "functions" } : {}),
       },
     ])
   })
 
-  test("streams apply_patch as Responses custom tool events", async () => {
+  test.each([false, true])("streams custom calls %j", async (namespaced) => {
     const translation = translate({
       input: [
         {
           role: "developer",
-          tools: [{ type: "custom", name: "apply_patch" }],
+          tools:
+            namespaced ?
+              [
+                {
+                  type: "namespace",
+                  name: "functions",
+                  tools: [{ type: "custom", name: "apply_patch" }],
+                },
+              ]
+            : [{ type: "custom", name: "apply_patch" }],
           type: "additional_tools",
         },
         { role: "user", content: "Patch it", type: "message" },
@@ -966,11 +2073,13 @@ describe("Responses Lite to Messages translation", () => {
       outputDone?.type === "response.output_item.done"
       && outputDone.item.type === "custom_tool_call"
     ) {
+      expect(outputDone.item.id).toMatch(/^ctc_/)
       expect(outputDone.item).toMatchObject({
         type: "custom_tool_call",
         name: "apply_patch",
         input: "*** Begin Patch",
         status: "completed",
+        ...(namespaced ? { namespace: "functions" } : {}),
       })
     }
     const completed = events.at(-1)
@@ -1044,6 +2153,8 @@ describe("Responses Lite to Messages translation", () => {
     })
 
     expect(reasoningItems).toHaveLength(4)
+    expect(new Set(reasoningItems.map((item) => item.id)).size).toBe(2)
+    expect(reasoningItems.every((item) => item.id.endsWith("__a1"))).toBe(true)
     expect(reasoningItems[0]?.encrypted_content).toBe("")
     expect(reasoningItems[1]?.encrypted_content).toBe("")
     expect(reasoningItems[2]?.encrypted_content).toBe("")

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test"
 
-import { requestContext } from "~/lib/request-context"
+import { requestContext } from "~/lib/http/request-context"
 import { state } from "~/lib/state"
 import { getModels } from "~/services/codex/get-models"
 import {
@@ -119,6 +119,8 @@ describe("codex api helpers", () => {
         "openai-beta": "responses=stable",
         originator: "test-client",
         "user-agent": "test-agent",
+        "x-api-key": "gateway-api-key",
+        "x-goog-api-key": "gateway-goog-api-key",
         "x-trace-id": "trace-123",
       }),
     )
@@ -130,6 +132,29 @@ describe("codex api helpers", () => {
     expect(headers.get("openai-beta")).toBe("responses=stable")
     expect(headers.get("originator")).toBe("test-client")
     expect(headers.get("user-agent")).toBe("test-agent")
+    expect(headers.get("x-api-key")).toBeNull()
+    expect(headers.get("x-goog-api-key")).toBeNull()
+  })
+
+  test("strips x-goog-api-key from codex websocket headers as well", () => {
+    state.codexAccessToken = "codex-token"
+    state.codexAccountId = "codex-account"
+
+    const request = prepareCodexResponsesWebSocketRequest(
+      {
+        input: "hello",
+        model: "gpt-5.4",
+        stream: true,
+      },
+      new Headers({
+        "x-api-key": "gateway-api-key",
+        "x-goog-api-key": "gateway-goog-api-key",
+      }),
+    )
+
+    expect(request.headers.authorization).toBe("Bearer codex-token")
+    expect(request.headers["x-api-key"]).toBeUndefined()
+    expect(request.headers["x-goog-api-key"]).toBeUndefined()
   })
 
   test("fills missing codex headers when the request omits them", () => {
@@ -206,18 +231,80 @@ describe("codex api helpers", () => {
     )
   })
 
+  test("excludes tracing headers from websocket pool keys", () => {
+    state.codexAccessToken = "codex-token"
+    state.codexAccountId = "codex-account"
+
+    const prepare = (headers: Record<string, string> = {}) =>
+      prepareCodexResponsesWebSocketRequest(
+        { input: "hello", model: "gpt-5.4", stream: true },
+        new Headers({
+          "user-agent": "test-agent",
+          "session-id": "session-1",
+          ...headers,
+        }),
+      )
+    const baseline = prepare()
+    const traceId = "52a64ee0f3631c9e1292db876e42bde0"
+
+    for (const spanId of ["c029695a2b515d4c", "55a7923ad197a664"]) {
+      const sampled = spanId === "c029695a2b515d4c" ? "1" : "0"
+      const tracingHeaders = {
+        b3: `${traceId}-${spanId}-${sampled}`,
+        traceparent: `00-${traceId}-${spanId}-0${sampled}`,
+        tracestate: `vendor=${spanId}`,
+        baggage: `request=${spanId}`,
+        "x-b3-traceid": traceId,
+        "x-b3-spanid": spanId,
+        "x-b3-parentspanid": spanId,
+        "x-b3-sampled": sampled,
+        "x-b3-flags": sampled,
+        "x-b3-custom": spanId,
+      }
+      for (const [name, value] of Object.entries(tracingHeaders)) {
+        expect(prepare({ [name]: value }).poolKey).toBe(baseline.poolKey)
+        expect(prepare({ [name.toUpperCase()]: value }).poolKey).toBe(
+          baseline.poolKey,
+        )
+      }
+
+      const request = prepare(tracingHeaders)
+      expect(request.poolKey).toBe(baseline.poolKey)
+      for (const name of [
+        "b3",
+        "baggage",
+        "x-b3-spanid",
+        "x-b3-parentspanid",
+        "x-b3-sampled",
+        "x-b3-flags",
+        "x-b3-custom",
+      ] as const) {
+        expect(request.headers[name]).toBe(tracingHeaders[name])
+      }
+    }
+
+    expect(prepare({ "session-id": "session-2" }).poolKey).not.toBe(
+      baseline.poolKey,
+    )
+  })
+
   test("returns the static codex model catalog", () => {
     const models = getModels()
 
     expect(models.object).toBe("list")
     expect(models.data.map((model) => model.id)).toEqual([
-      "gpt-5.3-codex-spark",
-      "gpt-5.4",
-      "gpt-5.4-mini",
-      "gpt-5.5",
       "gpt-5.6-sol",
       "gpt-5.6-terra",
       "gpt-5.6-luna",
+      "gpt-6-astra",
+      "gpt-6-luna",
+      "gpt-6-sol",
+      "gpt-6.1-sol",
+      "gpt-6.1-terra",
+      "gpt-6.2-sol",
+      "gpt-6.2-astra",
+      "codex-auto-review",
+      "gpt-reserve",
     ])
     expect(
       models.data.every(
@@ -244,9 +331,48 @@ describe("codex api helpers", () => {
       expect(model.capabilities.limits.max_output_tokens).toBe(128_000)
     }
 
+    const gpt61Sol = models.data.find((model) => model.id === "gpt-6.1-sol")
+    expect(gpt61Sol).toMatchObject({
+      capabilities: {
+        limits: {
+          max_context_window_tokens: 872_000,
+          max_output_tokens: 128_000,
+          max_prompt_tokens: 872_000,
+        },
+        supports: {
+          reasoning_effort: ["low", "medium", "high", "xhigh", "max"],
+          vision: true,
+        },
+      },
+      id: "gpt-6.1-sol",
+      name: "GPT-6.1 Sol",
+    })
+    expect(gpt61Sol?.capabilities.supports.reasoning_effort).not.toContain(
+      "none",
+    )
+    expect(gpt61Sol?.capabilities.supports.reasoning_effort).not.toContain(
+      "minimal",
+    )
+    expect(gpt61Sol?.capabilities.supports.reasoning_effort).not.toContain(
+      "ultra",
+    )
+
     expect(
-      models.data.find((model) => model.id === "gpt-5.5")?.capabilities.supports
-        .reasoning_effort,
-    ).not.toContain("max")
+      models.data.find((model) => model.id === "gpt-6.1-terra"),
+    ).toMatchObject({
+      capabilities: {
+        limits: {
+          max_context_window_tokens: 872_000,
+          max_output_tokens: 128_000,
+          max_prompt_tokens: 872_000,
+        },
+        supports: {
+          reasoning_effort: ["none", "low", "medium", "high", "xhigh", "max"],
+          vision: true,
+        },
+      },
+      id: "gpt-6.1-terra",
+      name: "GPT-6.1 Terra",
+    })
   })
 })

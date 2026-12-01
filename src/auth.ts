@@ -14,17 +14,37 @@ import {
   type ProviderConfig,
   type ProviderType,
 } from "./lib/config"
-import { loginCodex } from "./lib/oauth/codex"
-import { PATHS, ensurePaths } from "./lib/paths"
-import { getConfiguredApiKeys } from "./lib/request-auth"
+import { loginCodex } from "./lib/auth/oauth/codex"
+import { loginXai } from "./lib/auth/oauth/xai"
+import {
+  persistXaiCredentials,
+  getXaiAccounts,
+  selectXaiAccount,
+  removeXaiAccount,
+} from "./lib/auth/xai-token"
+import {
+  loadModelsDevProviderOptions,
+  type ModelsDevProviderOption,
+} from "./lib/catalog/models-dev-cache"
+import { PATHS, ensurePaths } from "./lib/storage/paths"
+import { getConfiguredApiKeys } from "./lib/auth/request-auth"
 import {
   QUICK_PROVIDER_CONFIGS,
   type QuickProviderName,
-} from "./lib/quick-providers"
+} from "./lib/config/quick-providers"
+import { prompt } from "./lib/cli/interactive-prompt"
 import { state } from "./lib/state"
-import { persistCodexCredentials, setupGitHubToken } from "./lib/token"
+import {
+  getCodexAccounts,
+  persistCodexCredentials,
+  removeCodexAccount,
+  selectCodexAccount,
+  setupGitHubToken,
+  type CodexAccountSummary,
+} from "./lib/auth/token"
 
 interface RunAuthOptions {
+  alias?: string
   provider?: string
   verbose: boolean
   showToken: boolean
@@ -34,7 +54,11 @@ const authArgs = {
   provider: {
     type: "string",
     description:
-      "Provider to log in with or configure (copilot, codex, opencode-go, kimi, deepseek, dashscope, openrouter, custom)",
+      "Provider to log in with or configure (copilot, codex, xai, opencode-go, kimi, deepseek, dashscope, openrouter, custom)",
+  },
+  alias: {
+    type: "string",
+    description: "Optional alias for a Codex or xAI account",
   },
   verbose: {
     alias: "v",
@@ -49,7 +73,7 @@ const authArgs = {
   },
 } as const
 
-const BUILTIN_PROVIDER_NAMES = ["copilot", "codex"] as const
+const BUILTIN_PROVIDER_NAMES = ["copilot", "codex", "xai"] as const
 const QUICK_PROVIDER_NAMES = Object.keys(
   QUICK_PROVIDER_CONFIGS,
 ) as Array<QuickProviderName>
@@ -60,7 +84,11 @@ const AUTH_PROVIDER_NAMES = [
 ] as const
 const CUSTOM_PROVIDER_AUTH_TYPE_OPTION = "__default__"
 const QUICK_PROVIDER_DEFAULT_TYPE_OPTION = "__default__"
-const CUSTOM_PROVIDER_AUTH_TYPES = ["x-api-key", "authorization"] as const
+const CUSTOM_PROVIDER_AUTH_TYPES = [
+  "x-api-key",
+  "x-goog-api-key",
+  "authorization",
+] as const
 
 type BuiltinProviderName = (typeof BUILTIN_PROVIDER_NAMES)[number]
 type AuthProviderName = (typeof AUTH_PROVIDER_NAMES)[number]
@@ -69,6 +97,7 @@ type CustomProviderAuthType = (typeof CUSTOM_PROVIDER_AUTH_TYPES)[number]
 const BUILTIN_PROVIDER_LABELS: Record<BuiltinProviderName, string> = {
   copilot: "GitHub Copilot",
   codex: "OpenAI Codex",
+  xai: "xAI (SuperGrok Subscription)",
 }
 const AUTH_PROVIDER_LABELS: Record<AuthProviderName, string> = {
   ...BUILTIN_PROVIDER_LABELS,
@@ -117,7 +146,7 @@ async function resolveProviderSelection(
     return availableProviders[0]
   }
 
-  const provider = await consola.prompt("Select a provider to log in with", {
+  const provider = await prompt("Select a provider to log in with", {
     type: "select",
     options: availableProviders.map((providerName) => ({
       label: `${AUTH_PROVIDER_LABELS[providerName]} (${providerName})`,
@@ -143,7 +172,11 @@ function assertCustomProviderName(providerName: string): void {
     )
   }
 
-  if (providerName === "copilot" || providerName === "codex") {
+  if (
+    providerName === "copilot"
+    || providerName === "github-copilot"
+    || providerName === "codex"
+  ) {
     throw new Error(
       `Provider name '${providerName}' is reserved for a builtin provider`,
     )
@@ -154,7 +187,7 @@ async function promptRequiredText(
   message: string,
   fieldName: string,
 ): Promise<string> {
-  const value = await consola.prompt(message, { type: "text" })
+  const value = await prompt(message, { type: "text" })
   const normalizedValue = typeof value === "string" ? value.trim() : ""
   if (!normalizedValue) {
     throw new Error(`${fieldName} must be a non-empty string`)
@@ -172,7 +205,7 @@ function canUseMaskedPrompt(): boolean {
 
 async function promptMaskedText(message: string): Promise<string> {
   if (!canUseMaskedPrompt()) {
-    const value = await consola.prompt(message, { type: "text" })
+    const value = await prompt(message, { type: "text" })
     return typeof value === "string" ? value : ""
   }
 
@@ -250,18 +283,22 @@ async function promptRequiredSecret(
   return normalizedValue
 }
 
-async function promptCustomProviderName(): Promise<string> {
-  const providerName = await promptRequiredText(
-    "Enter provider name",
-    "Provider name",
-  )
+async function promptCustomProviderName(defaultName?: string): Promise<string> {
+  const value = await prompt("Enter provider name", {
+    type: "text",
+    ...(defaultName ? { default: defaultName, initial: defaultName } : {}),
+  })
+  const providerName = (value || defaultName || "").trim()
   assertCustomProviderName(providerName)
   return providerName
 }
 
-async function promptCustomProviderType(): Promise<ProviderType> {
-  const providerType = await consola.prompt("Select provider type", {
+async function promptCustomProviderType(
+  defaultType?: ProviderType,
+): Promise<ProviderType> {
+  const providerType = await prompt("Select provider type", {
     type: "select",
+    initial: defaultType,
     options: SUPPORTED_PROVIDER_TYPES.map((type) => ({
       label: type,
       value: type,
@@ -278,10 +315,53 @@ async function promptCustomProviderType(): Promise<ProviderType> {
   return providerType
 }
 
+async function promptModelsDevProvider(): Promise<
+  ModelsDevProviderOption | undefined
+> {
+  const source = await prompt("Choose custom provider source", {
+    type: "select",
+    options: [
+      { label: "Enter manually", value: "manual" },
+      { label: "Choose from models.dev", value: "models-dev" },
+    ],
+  })
+  if (source === "manual") return undefined
+  if (source !== "models-dev") throw new Error("No provider source selected")
+
+  const providers = await loadModelsDevProviderOptions()
+  const query = (
+    (await prompt("Search models.dev providers (blank to list all)", {
+      type: "text",
+    })) ?? ""
+  )
+    .trim()
+    .toLowerCase()
+  const matches = providers.filter(
+    (provider) =>
+      provider.id.toLowerCase().includes(query)
+      || provider.name.toLowerCase().includes(query),
+  )
+  if (matches.length === 0) {
+    throw new Error("No matching models.dev providers with a supported API URL")
+  }
+  const selectedId = await prompt("Select a models.dev provider", {
+    type: "select",
+    options: matches.map((provider) => ({
+      label: `${provider.name} (${provider.id}) — ${provider.type}`,
+      value: provider.id,
+    })),
+  })
+  const selectedProvider = matches.find(
+    (provider) => provider.id === selectedId,
+  )
+  if (!selectedProvider) throw new Error("No models.dev provider selected")
+  return selectedProvider
+}
+
 async function promptQuickProviderType(
   defaultType: ProviderType,
 ): Promise<ProviderType> {
-  const providerType = await consola.prompt(
+  const providerType = await prompt(
     `Select provider type (default: ${defaultType})`,
     {
       type: "select",
@@ -315,6 +395,7 @@ async function promptQuickProviderType(
 function getDefaultProviderAuthType(
   providerType: ProviderType,
 ): ProviderAuthType {
+  if (providerType === "google") return "x-goog-api-key"
   return providerType === "anthropic" ? "x-api-key" : "authorization"
 }
 
@@ -322,7 +403,7 @@ async function promptCustomProviderAuthType(
   providerType: ProviderType,
 ): Promise<ProviderAuthType | undefined> {
   const defaultAuthType = getDefaultProviderAuthType(providerType)
-  const authType = await consola.prompt("Select provider auth type", {
+  const authType = await prompt("Select provider auth type", {
     type: "select",
     options: [
       {
@@ -350,7 +431,7 @@ async function promptCustomProviderAuthType(
 async function promptQuickProviderBaseUrl(
   defaultBaseUrl: string,
 ): Promise<string> {
-  const value = await consola.prompt(
+  const value = await prompt(
     `Enter provider baseUrl (default: ${defaultBaseUrl})`,
     {
       type: "text",
@@ -376,16 +457,23 @@ function buildCustomProviderConfig(
     baseUrl: string
     pricingCurrency?: string
     type: ProviderType
+    modelsDevProviderId?: string
   },
 ): ProviderConfig {
   return {
     type: options.type,
     enabled: true,
     baseUrl: options.baseUrl,
+    ...(options.modelsDevProviderId && {
+      modelsDevProviderId: options.modelsDevProviderId,
+    }),
     apiKey: options.apiKey,
     ...(options.authType ? { authType: options.authType } : {}),
     pricingCurrency:
       options.pricingCurrency ?? existingProviderConfig.pricingCurrency,
+    ...(existingProviderConfig.agentsModels !== undefined ?
+      { agentsModels: existingProviderConfig.agentsModels }
+    : {}),
     ...(existingProviderConfig.models ?
       { models: existingProviderConfig.models }
     : {}),
@@ -393,11 +481,15 @@ function buildCustomProviderConfig(
 }
 
 async function configureCustomProvider(): Promise<void> {
-  const providerName = await promptCustomProviderName()
-  const type = await promptCustomProviderType()
-  const baseUrl = normalizeProviderBaseUrl(
-    await promptRequiredText("Enter provider baseUrl", "baseUrl"),
-  )
+  const catalogProvider = await promptModelsDevProvider()
+  const providerName = await promptCustomProviderName(catalogProvider?.id)
+  const type = await promptCustomProviderType(catalogProvider?.type)
+  const baseUrl =
+    catalogProvider ?
+      await promptQuickProviderBaseUrl(catalogProvider.api)
+    : normalizeProviderBaseUrl(
+        await promptRequiredText("Enter provider baseUrl", "baseUrl"),
+      )
   if (!baseUrl) {
     throw new Error("baseUrl must be a non-empty string")
   }
@@ -412,6 +504,7 @@ async function configureCustomProvider(): Promise<void> {
       apiKey,
       authType,
       baseUrl,
+      modelsDevProviderId: catalogProvider?.id,
       type,
     }),
   )
@@ -453,7 +546,7 @@ async function configureQuickProvider(
   )
 }
 
-async function loginWithCodex(): Promise<void> {
+async function loginWithCodex(alias?: string): Promise<void> {
   const credentials = await loginCodex({
     onAuth(info) {
       consola.info("Open the following URL to authenticate with Codex:")
@@ -463,22 +556,31 @@ async function loginWithCodex(): Promise<void> {
       }
     },
     onPrompt(message) {
-      return consola.prompt(message, {
-        type: "text",
-      })
+      return prompt(message, { type: "text" }).then((value) => value ?? "")
     },
     onProgress(message) {
       consola.debug(message)
     },
   })
 
-  await persistCodexCredentials(credentials, { enableProvider: true })
+  await persistCodexCredentials(credentials, {
+    activateAccount: true,
+    alias,
+    enableProvider: true,
+  })
   consola.success(
     `Codex provider config written to ${PATHS.CONFIG_PATH} and credentials written to ${PATHS.CODEX_CREDENTIAL_PATH}`,
   )
 }
 
-async function loginWithProvider(provider: AuthProviderName): Promise<void> {
+async function loginWithProvider(
+  provider: AuthProviderName,
+  alias?: string,
+): Promise<void> {
+  if (alias !== undefined && provider !== "codex" && provider !== "xai") {
+    throw new Error("--alias is only supported with the codex or xai provider")
+  }
+
   if (provider === "copilot") {
     await setupGitHubToken({ force: true })
     consola.success("GitHub token written to", PATHS.GITHUB_TOKEN_PATH)
@@ -486,7 +588,24 @@ async function loginWithProvider(provider: AuthProviderName): Promise<void> {
   }
 
   if (provider === "codex") {
-    await loginWithCodex()
+    await loginWithCodex(alias)
+    return
+  }
+
+  if (provider === "xai") {
+    const credentials = await loginXai({
+      onAuth(info) {
+        consola.info("Open the following URL to authenticate with xAI:")
+        consola.log(info.url)
+        consola.info(
+          `Open ${info.verificationUri} on any device and enter code: ${info.userCode}`,
+        )
+      },
+    })
+    await persistXaiCredentials(credentials, { alias })
+    consola.success(
+      `xAI provider config written to ${PATHS.CONFIG_PATH} and credentials written to ${PATHS.XAI_CREDENTIAL_PATH}`,
+    )
     return
   }
 
@@ -505,7 +624,7 @@ export async function runProviderSetup(): Promise<void> {
 }
 
 export async function runAuthLogin(options: RunAuthOptions): Promise<void> {
-  const tlsModule = await import("./lib/tls")
+  const tlsModule = await import("./lib/http/tls")
   tlsModule.enableSystemCACompat()
 
   if (options.verbose) {
@@ -519,7 +638,110 @@ export async function runAuthLogin(options: RunAuthOptions): Promise<void> {
   const provider = await resolveProviderSelection(options.provider)
 
   consola.info(`Logging in with ${AUTH_PROVIDER_LABELS[provider]}`)
-  await loginWithProvider(provider)
+  await loginWithProvider(provider, options.alias)
+}
+
+const authAccountArgs = {
+  list: {
+    alias: "l",
+    type: "boolean",
+    default: false,
+    description: "List stored OAuth accounts",
+  },
+  remove: {
+    alias: "r",
+    type: "string",
+    description:
+      "Remove an OAuth account by alias or account id; the account in use cannot be removed",
+  },
+  use: {
+    alias: "u",
+    type: "string",
+    description: "Select an OAuth account by alias or account id",
+  },
+} as const
+
+interface RunAuthAccountsOptions {
+  list?: boolean
+  remove?: string
+  use?: string
+}
+
+function formatOAuthAccountName(
+  account: Pick<CodexAccountSummary, "accountId" | "alias">,
+): string {
+  return account.alias ?
+      `${account.alias} (${account.accountId})`
+    : account.accountId
+}
+
+function formatOAuthAccount(account: CodexAccountSummary): string {
+  return `${account.active ? "*" : "-"} ${formatOAuthAccountName(account)}`
+}
+
+export async function runAuthCodex(
+  options: RunAuthAccountsOptions,
+): Promise<void> {
+  return await runAuthAccounts("codex", options)
+}
+
+export async function runAuthAccounts(
+  provider: "codex" | "xai",
+  options: RunAuthAccountsOptions,
+): Promise<void> {
+  const label = provider === "codex" ? "Codex" : "xAI"
+  const accountsApi =
+    provider === "codex" ?
+      {
+        list: getCodexAccounts,
+        select: selectCodexAccount,
+        remove: removeCodexAccount,
+      }
+    : {
+        list: getXaiAccounts,
+        select: selectXaiAccount,
+        remove: removeXaiAccount,
+      }
+  await ensurePaths()
+
+  const operationCount = [
+    options.list === true,
+    options.use !== undefined,
+    options.remove !== undefined,
+  ].filter(Boolean).length
+  if (operationCount > 1) {
+    throw new Error("Use only one of --list, --use, or --remove per invocation")
+  }
+
+  if (options.use !== undefined) {
+    const account = await accountsApi.select(options.use)
+    consola.success(
+      `Selected ${label} account ${formatOAuthAccountName(account)}`,
+    )
+    consola.info(`Restart the server to use the selected ${label} account.`)
+    return
+  }
+
+  if (options.remove !== undefined) {
+    const account = await accountsApi.remove(options.remove)
+    consola.success(
+      `Removed ${label} account ${formatOAuthAccountName(account)}`,
+    )
+    return
+  }
+
+  const accounts = await accountsApi.list()
+  if (accounts.length === 0) {
+    consola.info(
+      `No ${label} accounts configured. Run \`copilot-api auth login --provider ${provider}\` to add one.`,
+    )
+    return
+  }
+
+  consola.info(`Configured ${label} accounts:`)
+  for (const account of accounts) {
+    consola.info(formatOAuthAccount(account))
+  }
 }
 
 const authKeysArgs = {
@@ -562,7 +784,7 @@ function normalizeAuthKeyValue(value: string): string {
 }
 
 export async function runAuthKeys(options: RunAuthKeysOptions): Promise<void> {
-  const tlsModule = await import("./lib/tls")
+  const tlsModule = await import("./lib/http/tls")
   tlsModule.enableSystemCACompat()
 
   await ensurePaths()
@@ -624,7 +846,7 @@ export async function runAuthKeys(options: RunAuthKeysOptions): Promise<void> {
   const currentKeys = getConfiguredApiKeys()
   if (currentKeys.length === 0) {
     consola.info(
-      "No API keys configured. Run `npx copilot-api auth keys --add <key>` to add one.",
+      "No API keys configured. Run `npx @jeffreycao/copilot-api@latest auth keys --add <key>` to add one.",
     )
     return
   }
@@ -643,6 +865,7 @@ const authLogin = defineCommand({
   args: authArgs,
   run({ args }) {
     return runAuthLogin({
+      alias: args.alias,
       provider: args.provider,
       verbose: args.verbose,
       showToken: args["show-token"],
@@ -653,7 +876,7 @@ const authLogin = defineCommand({
 const authKeys = defineCommand({
   meta: {
     name: "keys",
-    description: "Manage gateway API keys (auth.apiKeys) in the config",
+    description: "Manage gateway API keys (auth.apiKeyConfigs) in the config",
   },
   args: authKeysArgs,
   run({ args }) {
@@ -666,6 +889,21 @@ const authKeys = defineCommand({
   },
 })
 
+const authCodex = defineCommand({
+  meta: {
+    name: "codex",
+    description: "List, select, or remove stored Codex accounts",
+  },
+  args: authAccountArgs,
+  run({ args }) {
+    return runAuthCodex({
+      list: args.list,
+      remove: args.remove,
+      use: args.use,
+    })
+  },
+})
+
 export const auth = defineCommand({
   meta: {
     name: "auth",
@@ -673,6 +911,18 @@ export const auth = defineCommand({
   },
   args: authArgs,
   subCommands: {
+    codex: authCodex,
+    xai: defineCommand({
+      meta: { name: "xai", description: "Manage stored xAI accounts" },
+      args: authAccountArgs,
+      run({ args }) {
+        return runAuthAccounts("xai", {
+          list: args.list,
+          remove: args.remove,
+          use: args.use,
+        })
+      },
+    }),
     login: authLogin,
     keys: authKeys,
   },
@@ -682,6 +932,7 @@ export const auth = defineCommand({
     }
 
     return runAuthLogin({
+      alias: args.alias,
       provider: args.provider,
       verbose: args.verbose,
       showToken: args["show-token"],

@@ -20,14 +20,18 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: '24'
+          node-version: '22.23.4'
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: '1.4.0'
+          bun-version: '1.4.4'
       - run: bun install --frozen-lockfile
+      - working-directory: desktop
+        run: bun install --frozen-lockfile
       - run: bun run lint:all
       - run: bun run typecheck
-      - run: bun test --isolate
+      - working-directory: desktop
+        run: bun run typecheck
+      - run: bun test --isolate tests desktop/tests plugin
       - run: bun run build
       - name: Publish immutable npm tarball and digest (no upstream npm publish)
         env:
@@ -45,4 +49,4 @@ jobs:
           sha256sum "$package" > "$package.sha256"
           gh release create "$tag" "$package" "$package.sha256" \
             --target "$GITHUB_SHA" --title "gc2cc proxy $version" \
-            --notes "Owned gc2cc build. Source: $GITHUB_SHA. Upstream baseline 2.3.3; preserves current-turn images and budgets historical Copilot Responses images. No upstream npm namespace is published."
+            --notes "Owned gc2cc build. Source: $GITHUB_SHA. Upstream baseline 2.10.1; preserves current-turn images and budgets historical Copilot Responses images. No upstream npm namespace is published."
