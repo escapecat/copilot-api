@@ -31,9 +31,9 @@ jobs:
       - run: bun run typecheck
       - working-directory: desktop
         run: bun run typecheck
-      - run: bun test --isolate tests desktop/tests plugin
+      - run: bun test --isolate tests desktop/tests plugin > release-validation.log 2>&1
       - run: bun run build
-      - name: Publish immutable npm tarball and digest (no upstream npm publish)
+      - name: Publish versioned npm tarball and digest without replacing existing assets
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
@@ -50,3 +50,9 @@ jobs:
           gh release create "$tag" "$package" "$package.sha256" \
             --target "$GITHUB_SHA" --title "gc2cc proxy $version" \
             --notes "Owned gc2cc build. Source: $GITHUB_SHA. Upstream baseline 2.10.1; preserves current-turn images and budgets historical Copilot Responses images. No upstream npm namespace is published."
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: owned-release-validation
+          path: release-validation.log
+          if-no-files-found: ignore
