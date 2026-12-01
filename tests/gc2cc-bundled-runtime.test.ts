@@ -1,6 +1,12 @@
 import { afterEach, expect, test } from "bun:test"
 import { execFileSync } from "node:child_process"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -27,6 +33,9 @@ function fixture() {
     dependencies: { hono: "^4.13.11" },
     bundledDependencies: ["hono"],
     files: ["npm-shrinkwrap.json"],
+    scripts: {
+      prepare: "node -e \"throw new Error('dev hook must not execute')\"",
+    },
   }
   const lock = {
     name: pkg.name,
@@ -70,7 +79,9 @@ test("bundled tarball installs its exact direct and transitive graph globally wi
     ?? execFileSync("node", ["-p", "process.execPath"], {
       encoding: "utf8",
     }).trim()
+  const originalPackage = readFileSync(join(root, "package.json"), "utf8")
   expect(packAndVerifyGlobalConsumer(root, node)).toEndWith(".tgz")
+  expect(readFileSync(join(root, "package.json"), "utf8")).toBe(originalPackage)
 }, 120_000)
 
 test("consumer verifier detects semver drift and missing transitive nodes", () => {

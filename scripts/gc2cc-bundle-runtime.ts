@@ -6,6 +6,7 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join, relative, resolve } from "node:path"
@@ -134,6 +135,8 @@ export function packAndVerifyGlobalConsumer(
   ].find(existsSync)
   assert(npm, "The selected Node runtime must include npm")
   const temporary = mkdtempSync(join(tmpdir(), "gc2cc-bundled-consumer-"))
+  const packagePath = join(root, "package.json")
+  const sourcePackageBytes = readFileSync(packagePath)
   const run = (args: Array<string>, cwd = root) =>
     execFileSync(node, [npm, ...args], {
       cwd,
@@ -143,6 +146,11 @@ export function packAndVerifyGlobalConsumer(
       maxBuffer: 8 * 1024 * 1024,
     })
   try {
+    const scripts = { ...pkg.scripts }
+    delete scripts.prepare
+    delete scripts.prepack
+    delete scripts.postpack
+    writeFileSync(packagePath, JSON.stringify({ ...pkg, scripts }, null, 2))
     const packed = JSON.parse(
       run([
         "pack",
@@ -204,6 +212,7 @@ export function packAndVerifyGlobalConsumer(
     }
     return archive
   } finally {
+    writeFileSync(packagePath, sourcePackageBytes)
     assert(dirname(temporary) === resolve(tmpdir()), "Unsafe fixture cleanup")
     rmSync(temporary, { recursive: true, force: true })
   }
