@@ -26,20 +26,20 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Validate the consumer npm shrinkwrap dependency graph
-        run: |
-          lock_dir=$(mktemp -d "$RUNNER_TEMP/consumer-lock.XXXXXX")
-          cp package.json "$lock_dir/package.json"
-          (cd "$lock_dir" && npm install --package-lock-only --ignore-scripts --include=optional && npm shrinkwrap --ignore-scripts)
-          cp "$lock_dir/npm-shrinkwrap.json" npm-shrinkwrap.json
-          npm ci --ignore-scripts --include=optional
-
       - name: Install desktop dependencies
         working-directory: desktop
         run: bun install --frozen-lockfile
 
       - name: Run linter
         run: bun run lint:all
+
+      - name: Validate the consumer npm shrinkwrap dependency graph
+        run: |
+          lock_dir=$(mktemp -d "$RUNNER_TEMP/consumer-lock.XXXXXX")
+          cp package.json "$lock_dir/package.json"
+          (cd "$lock_dir" && npm install --package-lock-only --ignore-scripts --include=optional --no-audit --no-fund && npm shrinkwrap --ignore-scripts)
+          cp "$lock_dir/npm-shrinkwrap.json" npm-shrinkwrap.json
+          npm ci --ignore-scripts --include=optional --no-audit --no-fund
 
       - name: Run type check
         run: bun run typecheck
