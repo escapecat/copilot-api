@@ -141,7 +141,7 @@ export function packAndVerifyGlobalConsumer(
     execFileSync(node, [npm, ...args], {
       cwd,
       encoding: "utf8",
-      timeout: 120_000,
+      timeout: 300_000,
       windowsHide: true,
       maxBuffer: 8 * 1024 * 1024,
     })
