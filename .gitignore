@@ -1,5 +1,7 @@
 # deps
 node_modules/
+/npm-shrinkwrap.json
+/package-lock.json
 
 # local env
 *.local

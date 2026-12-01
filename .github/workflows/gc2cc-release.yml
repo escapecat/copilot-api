@@ -31,9 +31,16 @@ jobs:
       - run: bun run typecheck
       - working-directory: desktop
         run: bun run typecheck
-      - run: bun test --isolate tests desktop/tests plugin
       - run: bun run build
-      - name: Publish immutable npm tarball and digest (no upstream npm publish)
+      - name: Lock and install the dependency graph that npm consumers will receive
+        run: |
+          lock_dir=$(mktemp -d "$RUNNER_TEMP/consumer-lock.XXXXXX")
+          cp package.json "$lock_dir/package.json"
+          (cd "$lock_dir" && npm install --package-lock-only --ignore-scripts --include=optional --no-audit --no-fund && npm shrinkwrap --ignore-scripts)
+          cp "$lock_dir/npm-shrinkwrap.json" npm-shrinkwrap.json
+          npm ci --ignore-scripts --include=optional --no-audit --no-fund
+      - run: bun test --isolate tests desktop/tests plugin > "$RUNNER_TEMP/release-validation.log" 2>&1
+      - name: Publish versioned npm tarball and digest without replacing existing assets
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
@@ -46,7 +53,25 @@ jobs:
             exit 0
           fi
           package=$(npm pack --ignore-scripts --json | node -e "let s='';process.stdin.on('data',x=>s+=x).on('end',()=>console.log(JSON.parse(s)[0].filename))")
+          tar -xOf "$package" package/npm-shrinkwrap.json | node -e '
+            let input = "";
+            process.stdin.on("data", chunk => input += chunk).on("end", () => {
+              const lock = JSON.parse(input);
+              const pkg = require("./package.json");
+              if (lock.name !== pkg.name || lock.version !== pkg.version || lock.lockfileVersion < 2) throw new Error("Packed npm shrinkwrap identity mismatch");
+              for (const name of Object.keys(pkg.dependencies || {})) {
+                const entry = lock.packages?.[`node_modules/${name}`];
+                if (!entry?.version || !entry?.resolved || !entry?.integrity) throw new Error(`Unpinned packed runtime dependency: ${name}`);
+              }
+              console.log("Packed runtime dependency graph is locked");
+            });'
           sha256sum "$package" > "$package.sha256"
           gh release create "$tag" "$package" "$package.sha256" \
             --target "$GITHUB_SHA" --title "gc2cc proxy $version" \
             --notes "Owned gc2cc build. Source: $GITHUB_SHA. Upstream baseline 2.10.1; preserves current-turn images and budgets historical Copilot Responses images. No upstream npm namespace is published."
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: owned-release-validation
+          path: ${{ runner.temp }}/release-validation.log
+          if-no-files-found: ignore

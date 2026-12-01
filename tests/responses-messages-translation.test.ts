@@ -60,6 +60,74 @@ const expectCanonicalBase64 = (value: string | undefined) => {
 }
 
 describe("Responses Lite to Messages translation", () => {
+  test("preserves answered history and rich custom results across both adapters", () => {
+    const image = "data:image/png;base64,aGVsbG8="
+    const payload = {
+      tools: [{ type: "custom", name: "exec" }],
+      input: [
+        { role: "user", content: "Inspect the current directory." },
+        {
+          id: "reasoning-continuity",
+          type: "reasoning",
+          summary: [{ type: "summary_text", text: "Use the directory tool." }],
+          encrypted_content: "preserved-reasoning-signature",
+        },
+        {
+          role: "assistant",
+          type: "message",
+          content: [{ type: "output_text", text: "Checking the directory." }],
+        },
+        {
+          type: "custom_tool_call",
+          name: "exec",
+          call_id: "call-exact-identity",
+          input: "text(await tools.exec_command({cmd:'Get-Location'}))",
+        },
+        {
+          type: "custom_tool_call_output",
+          call_id: "call-exact-identity",
+          output: [
+            {
+              type: "input_text",
+              text: "Actual directory: /verified/workspace",
+            },
+            { type: "input_image", image_url: image },
+          ],
+        },
+        {
+          role: "assistant",
+          type: "message",
+          content: [
+            { type: "output_text", text: "The directory was verified." },
+          ],
+        },
+        {
+          role: "user",
+          content: "What was the directory? Do not run it again.",
+        },
+      ],
+    } satisfies Omit<ResponsesPayload, "model">
+    const original = JSON.stringify(payload)
+    const messages = translate(payload).messagesPayload
+    const chat = translateToOpenAI(messages)
+    const working = chat.messages.find(
+      (message) => message.role === "assistant" && message.tool_calls?.length,
+    )
+    expect(working?.content).toBe("Checking the directory.")
+    expect(working?.reasoning_opaque).toBe("preserved-reasoning-signature")
+    expect(working?.tool_calls?.[0]?.id).toBe("call-exact-identity")
+    const result = chat.messages.find((message) => message.role === "tool")
+    expect(result?.tool_call_id).toBe("call-exact-identity")
+    expect(JSON.stringify(chat.messages)).toContain("/verified/workspace")
+    expect(JSON.stringify(chat.messages)).toContain(image)
+    expect(
+      chat.messages.some(
+        (message) => message.content === "The directory was verified.",
+      ),
+    ).toBe(true)
+    expect(JSON.stringify(payload)).toBe(original)
+  })
+
   test("includes yielded execution resume guidance in tool call tips", () => {
     expect(MESSAGES_TOOL_CALL_TIPS).toContain(
       "- Yielded execution is not truncated output. Resume a running `cell_id` with `functions.wait` (tool name: `wait`), and a live `session_id` with `tools.write_stdin`, until the command reaches a terminal result.",

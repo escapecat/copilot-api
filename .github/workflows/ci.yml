@@ -40,8 +40,23 @@ jobs:
         working-directory: desktop
         run: bun run typecheck
 
-      - name: Run tests
-        run: bun test --isolate tests desktop/tests plugin
-
-      - name: Build
+      - name: Build with the frozen development toolchain
         run: bun run build
+
+      - name: Install the locked consumer graph for runtime tests
+        run: |
+          lock_dir=$(mktemp -d "$RUNNER_TEMP/consumer-lock.XXXXXX")
+          cp package.json "$lock_dir/package.json"
+          (cd "$lock_dir" && npm install --package-lock-only --ignore-scripts --include=optional --no-audit --no-fund && npm shrinkwrap --ignore-scripts)
+          cp "$lock_dir/npm-shrinkwrap.json" npm-shrinkwrap.json
+          npm ci --ignore-scripts --include=optional --no-audit --no-fund
+
+      - name: Run tests
+        run: bun test --isolate tests desktop/tests plugin > "$RUNNER_TEMP/ci-validation.log" 2>&1
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: protocol-ci-validation
+          path: ${{ runner.temp }}/ci-validation.log
+          if-no-files-found: ignore

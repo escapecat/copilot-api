@@ -2,13 +2,14 @@ name: Sync upstream copilot-api
 
 on:
   schedule:
-    - cron: "15 1 * * 1"
+    - cron: "15 1 * * *"
   workflow_dispatch:
 
 permissions:
   contents: write
   pull-requests: write
   issues: write
+  actions: write
 
 concurrency:
   group: sync-upstream-copilot-api
@@ -79,6 +80,7 @@ jobs:
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git checkout -B "$branch" origin/gc2cc/stable
+          validated_base=$(git rev-parse origin/gc2cc/stable)
 
           open_conflict_issue() {
             local reason="$1"
@@ -100,7 +102,7 @@ jobs:
             else
               git merge --abort || true
               open_conflict_issue "Merge conflicts in: $(echo "$conflicts" | tr '\n' ' ')"
-              exit 0
+              exit 1
             fi
           fi
 
@@ -108,15 +110,17 @@ jobs:
             const fs = require('fs');
             const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
             pkg.version = process.argv[1];
+            if (!Array.isArray(pkg.files)) throw new Error('Review changed upstream package allowlist before release');
+            pkg.files = [...new Set([...pkg.files, 'npm-shrinkwrap.json'])];
             fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
           " "$target_version"
 
           sed -i "s/Upstream baseline [0-9]\+\.[0-9]\+\.[0-9]\+/Upstream baseline ${upstream_ver}/g" .github/workflows/gc2cc-release.yml
           sed -i "s/v[0-9]\+\.[0-9]\+\.[0-9]\+/${upstream_tag}/g" docs/gc2cc-image-budget.md
 
-          if ! (bun install --frozen-lockfile && (cd desktop && bun install --frozen-lockfile) && bun run lint:all && bun run typecheck && (cd desktop && bun run typecheck) && bun test --isolate tests desktop/tests plugin && bun run build); then
+          if ! (test -f src/services/copilot/responses-image-budget.ts && bun install --frozen-lockfile && (cd desktop && bun install --frozen-lockfile) && bun run lint:all && bun run typecheck && (cd desktop && bun run typecheck) && bun test --isolate tests desktop/tests plugin > "$RUNNER_TEMP/sync-validation.log" 2>&1 && bun run build); then
             open_conflict_issue "Automated lint/typecheck/tests/build failed after merging ${upstream_tag}."
-            exit 0
+            exit 1
           fi
 
           git add -A
@@ -127,9 +131,23 @@ jobs:
           if [ -z "$pr_num" ]; then
             gh pr create --base gc2cc/stable --head "$branch" \
               --title "chore: sync upstream copilot-api ${upstream_tag} (${target_version})" \
-              --body "Automated upstream sync from caozhiyuan/copilot-api@${upstream_tag} onto gc2cc/stable while preserving gc2cc historical-image budget. Current: ${current_full}, Target: ${target_version}. Automated CI passed. Merging triggers gc2cc-release.yml to publish immutable gc2cc-v${target_version}."
+              --body "Automated upstream sync from caozhiyuan/copilot-api@${upstream_tag} onto gc2cc/stable while preserving gc2cc historical-image budget. Current: ${current_full}, Target: ${target_version}. Full validation passed. The exact validated head is automatically merged only while its tested base is unchanged, then the owned release workflow is explicitly dispatched."
             pr_num=$(gh pr list --head "$branch" --base gc2cc/stable --state open --json number --jq '.[0].number // empty')
           fi
           if [ -n "$pr_num" ]; then
-            echo '{"reviewers":["escapecat"]}' | gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr_num}/requested_reviewers" --method POST --input - || true
+            remote_base=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/gc2cc/stable" --jq '.object.sha')
+            if [ "$remote_base" != "$validated_base" ]; then
+              open_conflict_issue "The stable branch changed during validation; refusing to merge an untested combined tree."
+              exit 1
+            fi
+            gh pr merge "$pr_num" --merge --match-head-commit "$(git rev-parse HEAD)"
+            # GITHUB_TOKEN merges do not emit another workflow-triggering push.
+            gh workflow run gc2cc-release.yml --ref gc2cc/stable
           fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: upstream-sync-validation
+          path: ${{ runner.temp }}/sync-validation.log
+          if-no-files-found: ignore
