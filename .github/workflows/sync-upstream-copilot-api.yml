@@ -63,6 +63,10 @@ jobs:
           echo "newer=$newer" >> "$GITHUB_OUTPUT"
           echo "Current: $current_full (base $current_base), upstream: $upstream_tag, newer: $newer"
 
+      - name: Reconcile same-version owned publication without rerunning validation
+        if: steps.check.outputs.newer == 'false'
+        run: node scripts/gc2cc-publication.ts reconcile '${{ steps.check.outputs.current_full }}'
+
       - name: Merge upstream and open PR (or report conflict)
         if: steps.check.outputs.newer == 'true'
         shell: bash

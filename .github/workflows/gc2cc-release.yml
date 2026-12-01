@@ -6,15 +6,34 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+  actions: read
 
 concurrency:
   group: gc2cc-release
   cancel-in-progress: false
 
 jobs:
-  release:
+  inspect:
+    name: Inspect current owned publication
     if: github.repository == 'escapecat/copilot-api' && github.ref == 'refs/heads/gc2cc/stable'
+    runs-on: ubuntu-latest
+    outputs:
+      complete: ${{ steps.publication.outputs.complete }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.23.4'
+      - id: publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/gc2cc-publication.ts inspect "$(node -p "require('./package.json').version")"
+
+  build:
+    name: Validate and stage owned package
+    needs: inspect
+    if: needs.inspect.result == 'success' && needs.inspect.outputs.complete != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -42,18 +61,11 @@ jobs:
       - run: bun test --isolate tests desktop/tests plugin > "$RUNNER_TEMP/release-validation.log" 2>&1
       - name: Retain only the locked portable runtime dependencies
         run: npm ci --omit=dev --ignore-scripts --include=optional --no-audit --no-fund
-      - name: Publish versioned npm tarball and digest without replacing existing assets
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Stage the exact tested publication bundle before any release write
         shell: bash
         run: |
           set -euo pipefail
           version=$(node -p "require('./package.json').version")
-          tag="gc2cc-v$version"
-          if gh release view "$tag" >/dev/null 2>&1; then
-            echo "Release already exists; never replace its assets."
-            exit 0
-          fi
           package=$(node scripts/gc2cc-bundle-runtime.ts)
           tar -xOf "$package" package/npm-shrinkwrap.json | node -e '
             let input = "";
@@ -67,13 +79,38 @@ jobs:
               }
               console.log("Packed runtime dependency graph is locked");
             });'
-          sha256sum "$package" > "$package.sha256"
-          gh release create "$tag" "$package" "$package.sha256" \
-            --target "$GITHUB_SHA" --title "gc2cc proxy $version" \
-            --notes "Owned gc2cc build. Source: $GITHUB_SHA. Upstream baseline 2.10.1; preserves current-turn images and budgets historical Copilot Responses images. No upstream npm namespace is published."
+          node scripts/gc2cc-publication.ts stage "$package" "$version" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$RUNNER_TEMP/gc2cc-publication"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gc2cc-publication
+          path: ${{ runner.temp }}/gc2cc-publication/
+          retention-days: 7
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: owned-release-validation
           path: ${{ runner.temp }}/release-validation.log
           if-no-files-found: ignore
+
+  publish:
+    name: Publish validated owned package
+    permissions:
+      contents: write
+      actions: read
+    needs: [inspect, build]
+    if: needs.build.result == 'success' && needs.inspect.outputs.complete != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.23.4'
+      - uses: actions/download-artifact@v4
+        with:
+          name: gc2cc-publication
+          path: ${{ runner.temp }}/gc2cc-publication
+      - name: Publish only the original validated bytes without replacing assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/gc2cc-publication.ts publish "$RUNNER_TEMP/gc2cc-publication"
