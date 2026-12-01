@@ -112,6 +112,7 @@ jobs:
             pkg.version = process.argv[1];
             if (!Array.isArray(pkg.files)) throw new Error('Review changed upstream package allowlist before release');
             pkg.files = [...new Set([...pkg.files, 'npm-shrinkwrap.json'])];
+            pkg.bundledDependencies = Object.keys(pkg.dependencies || {});
             fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
           " "$target_version"
 
