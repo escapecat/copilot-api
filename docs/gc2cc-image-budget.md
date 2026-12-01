@@ -6,11 +6,18 @@ release tarballs with SHA-256 digests; the release workflow never replaces
 existing assets or publishes into the upstream npm namespace. This policy does
 not assert that GitHub has enabled server-side release immutability.
 
-Starting with `2.10.1-gc2cc.2`, each package includes `npm-shrinkwrap.json`,
-generated in a clean directory and installed for the complete runtime test suite
-before packaging. The packed lock is checked for package identity and exact
-dependency versions, origins, and integrity. Previously published `.1` assets
-are not replaced and do not retroactively receive this dependency lock.
+Starting with `2.10.1-gc2cc.3`, packages bundle all direct and transitive runtime
+dependencies after testing the installed consumer lock. Publication then installs
+the actual tarball globally with an empty private cache, offline mode, and an
+unreachable registry, and compares every installed runtime node against the lock.
+Platform-specific packages, native binaries and install lifecycles require manual
+review rather than being silently published as portable. The tarball SHA-256
+therefore covers the delivered runtime dependency bytes, not just version ranges.
+
+Revision `.2` included a shrinkwrap but did not bundle dependencies; actual npm10
+global consumption demonstrated dependency drift despite the publisher's npm-ci
+test. It does not provide the `.3` delivery guarantee. Previously published `.1`
+and `.2` assets are never replaced.
 
 ## Incident and contract
 
