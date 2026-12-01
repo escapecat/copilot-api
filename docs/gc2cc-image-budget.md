@@ -1,9 +1,16 @@
 # gc2cc historical-image request budget
 
 The maintained `gc2cc/stable` line tracks reviewed upstream releases (currently
-`v2.10.1`). Builds have their own `-gc2cc.N` version and immutable GitHub
-release tarballs with SHA-256 digests; they never publish into the upstream npm
-namespace.
+`v2.10.1`). Builds have their own `-gc2cc.N` version and versioned GitHub
+release tarballs with SHA-256 digests; the release workflow never replaces
+existing assets or publishes into the upstream npm namespace. This policy does
+not assert that GitHub has enabled server-side release immutability.
+
+Starting with `2.10.1-gc2cc.2`, each package includes `npm-shrinkwrap.json`,
+generated in a clean directory and installed for the complete runtime test suite
+before packaging. The packed lock is checked for package identity and exact
+dependency versions, origins, and integrity. Previously published `.1` assets
+are not replaced and do not retroactively receive this dependency lock.
 
 ## Incident and contract
 
@@ -33,4 +40,4 @@ explicitly reattached; the model is told not to infer omitted image contents.
 
 Tests protect 0/49/50/51 boundaries, text-only follow-up, current-turn overflow,
 tool pairing, file IDs, non-mutation, deterministic replay, and the actual HTTP
-request body. A new immutable package is required for each deployed change.
+request body. A new versioned package is required for each deployed change.
