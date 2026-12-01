@@ -1,14 +1,51 @@
 import { Hono } from "hono"
 import { z } from "zod"
 
-import { forwardError } from "~/lib/error"
 import { getModelMappings, setModelMappings } from "~/lib/config"
-import { PATHS } from "~/lib/paths"
+import {
+  configEditorReply,
+  readAppConfigDocument,
+  validateAppConfigAtRevision,
+  writeAppConfigDocument,
+  type AppConfigSaveResult,
+} from "~/lib/config/config-document"
+import { reloadServerConfig } from "~/lib/config/config-reload"
+import { forwardError } from "~/lib/http/error"
+import { PATHS } from "~/lib/storage/paths"
 
 export const configRoutes = new Hono()
 
 const modelMappingsRequestSchema = z.object({
   modelMappings: z.record(z.string(), z.string()),
+})
+
+async function runAndReloadDocument(
+  operation: () => void,
+): Promise<AppConfigSaveResult> {
+  operation()
+  let applied = false
+  let refreshError: string | undefined
+  try {
+    await reloadServerConfig()
+    applied = true
+  } catch (error) {
+    refreshError = error instanceof Error ? error.message : String(error)
+  }
+  return {
+    ...readAppConfigDocument(),
+    saved: true,
+    applied,
+    ...(refreshError ? { refreshError } : {}),
+  }
+}
+
+configRoutes.post("/reload", async (c) => {
+  try {
+    await reloadServerConfig()
+    return c.json({ configPath: PATHS.CONFIG_PATH, reloaded: true })
+  } catch (error) {
+    return await forwardError(c, error)
+  }
 })
 
 configRoutes.get("/model-mappings", (c) => {
@@ -45,4 +82,42 @@ configRoutes.post("/model-mappings", async (c) => {
   } catch (error) {
     return await forwardError(c, error)
   }
+})
+
+configRoutes.get("/document", async (c) => {
+  return c.json(await configEditorReply(readAppConfigDocument, "readFailed"))
+})
+
+configRoutes.post("/document", async (c) => {
+  let body: unknown
+  try {
+    body = await c.req.json()
+  } catch {
+    body = null
+  }
+  return c.json(
+    await configEditorReply(
+      () => runAndReloadDocument(() => writeAppConfigDocument(body)),
+      "saveFailed",
+    ),
+  )
+})
+
+configRoutes.post("/document/apply", async (c) => {
+  let body: unknown
+  try {
+    body = await c.req.json()
+  } catch {
+    body = null
+  }
+  const revision =
+    typeof body === "object" && body !== null && "revision" in body ?
+      (body as { revision?: unknown }).revision
+    : undefined
+  return c.json(
+    await configEditorReply(
+      () => runAndReloadDocument(() => validateAppConfigAtRevision(revision)),
+      "applyFailed",
+    ),
+  )
 })

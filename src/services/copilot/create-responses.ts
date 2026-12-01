@@ -1,13 +1,15 @@
 import consola from "consola"
 import { createHash } from "node:crypto"
 
-import type { SubagentMarker } from "~/lib/subagent"
+import type { SubagentMarker } from "~/lib/http/subagent"
+import type { ResponsesStreamChunk } from "~/lib/http/responses-stream-event"
 import type {
   CreateResponsesReturn,
   ResponsesPayload,
   ResponsesResult,
   ResponsesStream,
   ResponsesTransport,
+  ResponseStreamEvent,
 } from "~/lib/types/responses"
 import type { PooledWebSocketRequest } from "~/services/responses-websocket"
 
@@ -17,30 +19,40 @@ import {
   copilotWebSocketHeaders,
   prepareForCompact,
   prepareInteractionHeaders,
-} from "~/lib/api-config"
-import { COMPACT_REQUEST, type CompactType } from "~/lib/compact"
-import { getResponsesTransportConfig } from "~/lib/config"
+} from "~/lib/providers/api-config"
+import { COMPACT_REQUEST, type CompactType } from "~/lib/http/compact"
+import {
+  getUpstreamTransportConfig,
+  isOutputEncryptedContentDisabled,
+} from "~/lib/config"
 import {
   logCopilotQuotaSnapshots,
   logCopilotRateLimits,
-  type CopilotQuotaSnapshot,
-} from "~/lib/copilot-rate-limit"
-import { HTTPError } from "~/lib/error"
+} from "~/lib/providers/copilot-rate-limit"
+import { HTTPError } from "~/lib/http/error"
+import { getResponsesContinuationSession } from "~/lib/responses-continuation"
+import { setPluginRequestActualModel } from "~/lib/http/request-context"
 import { state } from "~/lib/state"
 import {
-  createPooledWebSocketStream,
   createWebSocketUrl,
+  ResponsesWebSocketMessageTooLargeError,
 } from "~/services/responses-websocket"
+import { createContinuableResponsesWebSocketStream } from "~/services/responses-websocket-continuation"
 import {
+  createResponsesErrorServerSentEventChunk,
   createResponsesSafeStream,
+  decodeResponsesWebSocketChunk,
   encodePoolKeyPart,
-  isTerminalResponsesStreamChunk,
+  getResponsesStreamTerminalDisposition,
 } from "~/services/responses-websocket-helpers"
-import {
-  createResponsesHttpEventStream,
-  fetchResponsesWithLifecycle,
-} from "~/services/responses-http"
+import { createResponsesHttpEventStream } from "~/services/responses-http"
+import { fetchUpstreamWithLifecycle } from "~/services/upstream-http"
 import { budgetCopilotResponseImages } from "./responses-image-budget"
+
+// Copilot can return a generic internal_error for messages above 16 MiB.
+export const COPILOT_RESPONSES_WEBSOCKET_MAX_MESSAGE_BYTES = 16 * 1024 * 1024
+const COPILOT_RESPONSES_HTTP_MAX_REQUEST_BYTES = 32 * 1024 * 1024
+const COPILOT_RESPONSES_MIN_OUTPUT_TOKENS = 16
 
 interface ResponsesRequestOptions {
   vision: boolean
@@ -50,7 +62,8 @@ interface ResponsesRequestOptions {
   sessionId?: string
   compactType?: CompactType
   transport?: ResponsesTransport
-  signal?: AbortSignal
+  clientSignal?: AbortSignal
+  allowCompactionHttpFallback?: boolean
 }
 
 export const createResponses = async (
@@ -63,7 +76,8 @@ export const createResponses = async (
     sessionId,
     compactType,
     transport = "http",
-    signal,
+    clientSignal,
+    allowCompactionHttpFallback,
   }: ResponsesRequestOptions,
 ): Promise<CreateResponsesReturn> => {
   if (!state.copilotToken) throw new Error("Copilot token not found")
@@ -76,6 +90,9 @@ export const createResponses = async (
     )
   }
 
+  // Capture baseUrl alongside the auth headers so fallback never pairs an old
+  // token with a refreshed host.
+  const baseUrl = copilotBaseUrl(state)
   const headers: Record<string, string> = {
     ...copilotHeaders(state, requestId, vision),
     "x-initiator": initiator,
@@ -87,64 +104,184 @@ export const createResponses = async (
 
   // service_tier is not supported by github copilot
   payload = { ...payload, service_tier: undefined }
+  let upstreamPayload = omitUnsupportedCopilotInclude(payload)
+  const maxOutputTokens = upstreamPayload.max_output_tokens
+  if (
+    typeof maxOutputTokens === "number"
+    && Number.isInteger(maxOutputTokens)
+    && maxOutputTokens > 0
+    && maxOutputTokens < COPILOT_RESPONSES_MIN_OUTPUT_TOKENS
+  ) {
+    upstreamPayload = {
+      ...upstreamPayload,
+      max_output_tokens: COPILOT_RESPONSES_MIN_OUTPUT_TOKENS,
+    }
+  }
 
   consola.log(`<-- model: ${payload.model}`)
 
   const effectiveTransport =
     compactType === COMPACT_REQUEST ? "http" : transport
 
+  setPluginRequestActualModel(payload.model)
   if (payload.stream === true && effectiveTransport === "websocket") {
+    clientSignal?.throwIfAborted()
     const websocketRequest = prepareResponsesWebSocketRequest(
-      payload,
+      upstreamPayload,
       headers,
       {
+        baseUrl,
         requestId,
-        signal,
         subagentMarker,
       },
     )
-    const stream = createPooledResponsesWebSocketStream(websocketRequest)
+    // A client-supplied parent may refer to history only the socket can see.
+    const canFallBack =
+      allowCompactionHttpFallback
+      && upstreamPayload.previous_response_id == null
+    const stream = createPooledResponsesWebSocketStream(
+      websocketRequest,
+      clientSignal,
+      getResponsesContinuationSession(),
+      canFallBack ?
+        () =>
+          streamOversizedCompactionOverHttp(
+            baseUrl,
+            upstreamPayload,
+            headers,
+            clientSignal,
+          )
+      : undefined,
+    )
     return stream
   }
 
-  return await createHttpResponses(payload, headers, signal)
+  return await createHttpResponses(
+    baseUrl,
+    upstreamPayload,
+    headers,
+    clientSignal,
+  )
+}
+
+const omitUnsupportedCopilotInclude = (
+  payload: ResponsesPayload,
+): ResponsesPayload => {
+  if (
+    !payload.include?.includes("output.encrypted_content")
+    || !isOutputEncryptedContentDisabled(payload.model)
+  ) {
+    return payload
+  }
+
+  const include = payload.include.filter(
+    (item) => item !== "output.encrypted_content",
+  )
+  const upstreamPayload = { ...payload }
+  if (include.length === 0) {
+    delete upstreamPayload.include
+  } else {
+    upstreamPayload.include = include
+  }
+  return upstreamPayload
 }
 
 const createHttpResponses = async (
+  baseUrl: string,
   payload: ResponsesPayload,
   headers: Record<string, string>,
-  signal?: AbortSignal,
+  clientSignal?: AbortSignal,
 ): Promise<CreateResponsesReturn> => {
-  const transportConfig = getResponsesTransportConfig()
-  const response = await fetchResponsesWithLifecycle(
-    `${copilotBaseUrl(state)}/responses`,
-    {
-      method: "POST",
-      headers,
-      body: JSON.stringify(payload),
-    },
-    {
-      headersTimeoutMs: transportConfig.headersTimeoutMs,
-      signal,
-      streamInactivityTimeoutMs: transportConfig.streamInactivityTimeoutMs,
-    },
+  const response = await fetchHttpResponses(
+    baseUrl,
+    JSON.stringify(payload),
+    headers,
+    clientSignal,
   )
-
-  logCopilotRateLimits(response.headers)
-
   if (!response.ok) {
     consola.error("Failed to create responses", response)
     throw new HTTPError("Failed to create responses", response)
   }
 
   if (payload.stream) {
-    return createResponsesSafeStream(
-      createResponsesHttpEventStream(response, signal),
-      { signal },
-    )
+    return createResponsesSafeStream(createResponsesHttpEventStream(response))
   }
 
   return (await response.json()) as ResponsesResult
+}
+
+const fetchHttpResponses = async (
+  baseUrl: string,
+  body: string,
+  headers: Record<string, string>,
+  clientSignal?: AbortSignal,
+): Promise<Response> => {
+  const transportConfig = getUpstreamTransportConfig()
+  const response = await fetchUpstreamWithLifecycle(
+    `${baseUrl}/responses`,
+    {
+      method: "POST",
+      headers,
+      body,
+    },
+    {
+      clientSignal,
+      headersTimeoutMs: transportConfig.headersTimeoutMs,
+      streamInactivityTimeoutMs: transportConfig.streamInactivityTimeoutMs,
+    },
+  )
+
+  logCopilotRateLimits(response.headers)
+  return response
+}
+
+const streamOversizedCompactionOverHttp = async function* (
+  baseUrl: string,
+  payload: ResponsesPayload,
+  headers: Record<string, string>,
+  clientSignal?: AbortSignal,
+): ResponsesStream {
+  const body = JSON.stringify(payload)
+  if (Buffer.byteLength(body) > COPILOT_RESPONSES_HTTP_MAX_REQUEST_BYTES) {
+    yield createResponsesErrorServerSentEventChunk(
+      "The Responses compaction request exceeds the 32.0 MiB GitHub Copilot HTTP limit. Reduce the conversation size or start a new one.",
+      "context_length_exceeded",
+    )
+    return
+  }
+
+  const response = await fetchHttpResponses(
+    baseUrl,
+    body,
+    headers,
+    clientSignal,
+  )
+  if (response.ok) {
+    yield* createResponsesHttpEventStream(response)
+    return
+  }
+
+  const text = (await response.text()).trim()
+  let error: { code?: unknown; message?: unknown } | undefined
+  try {
+    error = (JSON.parse(text) as { error?: typeof error } | null)?.error
+  } catch {
+    // Copilot may return a plain-text error.
+  }
+  const message =
+    (typeof error?.message === "string" && error.message.trim())
+    || text
+    || `Copilot Responses compaction failed (HTTP ${response.status}).`
+  // HTTP 413 always indicates an oversized request; normalize unknown upstream
+  // codes (such as request_too_large) so clients do not retry the same body.
+  const code =
+    response.status === 413 ?
+      "context_length_exceeded"
+    : (typeof error?.code === "string" && error.code.trim()) || null
+  consola.warn(
+    `Copilot Responses compaction HTTP fallback failed (status=${response.status}, code=${code ?? "none"})`,
+  )
+  yield createResponsesErrorServerSentEventChunk(message, code)
 }
 
 type ResponsesWebSocketPayload = ResponsesPayload & {
@@ -159,8 +296,8 @@ export const prepareResponsesWebSocketRequest = (
   payload: ResponsesPayload,
   preparedHeaders: Record<string, string>,
   options: {
+    baseUrl?: string
     requestId: string
-    signal?: AbortSignal
     subagentMarker?: SubagentMarker | null
   },
 ): ResponsesWebSocketRequest => {
@@ -170,8 +307,7 @@ export const prepareResponsesWebSocketRequest = (
     headers: copilotWebSocketHeaders(preparedHeaders),
     poolKey: buildResponsesWebSocketPoolKey(payload, options),
     payload: buildResponsesWebSocketPayload(payload, initiator),
-    signal: options.signal,
-    url: buildResponsesWebSocketUrl(copilotBaseUrl(state)),
+    url: buildResponsesWebSocketUrl(options.baseUrl ?? copilotBaseUrl(state)),
   }
 }
 
@@ -212,24 +348,68 @@ export const getResponsesWebSocketInitiator = (
 
 const createPooledResponsesWebSocketStream = (
   request: ResponsesWebSocketRequest,
-): ResponsesStream => {
-  const transportConfig = getResponsesTransportConfig()
-  return createResponsesSafeStream(
-    createPooledWebSocketStream(request, {
-      createChunk: createResponsesWebSocketStreamChunk,
-      maxBufferedBytes: transportConfig.websocketMaxBufferedBytes,
-      maxBufferedMessages: transportConfig.websocketMaxBufferedMessages,
-      isTerminalChunk: isTerminalResponsesStreamChunk,
-      openErrorMessage: "Failed to create responses websocket",
-      openTimeoutMs: transportConfig.websocketOpenTimeoutMs,
-      poolIdleTimeoutMs: transportConfig.websocketPoolIdleTimeoutMs,
-      streamInactivityTimeoutMs: transportConfig.streamInactivityTimeoutMs,
-      streamErrorMessage: "Responses websocket stream error",
-      terminalChunkMissingMessage:
-        "Responses websocket ended without a terminal response",
-    }),
-    { signal: request.signal },
+  clientSignal?: AbortSignal,
+  continuationSession?: string,
+  httpFallback?: () => ResponsesStream,
+): ResponsesStream =>
+  createResponsesSafeStream(
+    streamWithCompactionHttpFallback(
+      createContinuableResponsesWebSocketStream(
+        request,
+        {
+          ...getResponsesWebSocketOptions(),
+        },
+        {
+          sessionId: continuationSession,
+          clientSignal,
+        },
+      ),
+      clientSignal,
+      httpFallback,
+    ),
+    { signal: clientSignal },
   )
+
+const getResponsesWebSocketOptions = () => {
+  const transportConfig = getUpstreamTransportConfig()
+  return {
+    createChunk: createResponsesWebSocketStreamChunk,
+    maxBufferedBytes: transportConfig.websocketMaxBufferedBytes,
+    maxBufferedMessages: transportConfig.websocketMaxBufferedMessages,
+    maxMessageBytes: COPILOT_RESPONSES_WEBSOCKET_MAX_MESSAGE_BYTES,
+    getTerminalDisposition: getResponsesStreamTerminalDisposition,
+    openErrorMessage: "Failed to create responses websocket",
+    openTimeoutMs: transportConfig.websocketOpenTimeoutMs,
+    poolIdleTimeoutMs: transportConfig.websocketPoolIdleTimeoutMs,
+    streamInactivityTimeoutMs: transportConfig.streamInactivityTimeoutMs,
+    streamErrorMessage:
+      "Upstream connection lost, Responses websocket stream error",
+    terminalChunkMissingMessage:
+      "Responses websocket ended without a terminal response, retry your request.",
+  }
+}
+
+const streamWithCompactionHttpFallback = async function* (
+  source: ResponsesStream,
+  clientSignal?: AbortSignal,
+  httpFallback?: () => ResponsesStream,
+): ResponsesStream {
+  if (clientSignal?.aborted) return
+  try {
+    yield* source
+  } catch (error) {
+    if (
+      !httpFallback
+      || !(error instanceof ResponsesWebSocketMessageTooLargeError)
+    ) {
+      throw error
+    }
+    if (clientSignal?.aborted) return
+    consola.debug(
+      "Copilot Responses compaction message exceeded WebSocket limit; falling back to HTTP",
+    )
+    yield* httpFallback()
+  }
 }
 
 export const buildResponsesWebSocketPayload = (
@@ -265,39 +445,21 @@ const getHeaderValue = (
   return match?.[1]
 }
 
-const createResponsesWebSocketStreamChunk = (
+export const createResponsesWebSocketStreamChunk = (
   data: string,
-): { data?: string; event?: string; id?: string } => {
-  if (data === "[DONE]") {
-    return { data }
-  }
+): ResponsesStreamChunk =>
+  decodeResponsesWebSocketChunk(data, normalizeCopilotWebSocketEvent)
 
-  try {
-    const parsed = JSON.parse(data) as {
-      copilot_quota_snapshots?: Record<string, CopilotQuotaSnapshot>
-      id?: unknown
-      type?: unknown
-      error?: {
-        code: string | null
-        message: string
-      }
-      code?: string | null
-      message?: string
-    }
-    if (parsed.type === "response.completed") {
-      logCopilotQuotaSnapshots(parsed.copilot_quota_snapshots)
-    }
-    if (parsed.type === "error" && parsed.error) {
-      consola.warn("Copilot responses websocket stream error:", parsed.error)
-      parsed.code = parsed.error.code
-      parsed.message = parsed.error.message
-    }
-    return {
-      event: typeof parsed.type === "string" ? parsed.type : undefined,
-      data: JSON.stringify(parsed),
-      id: typeof parsed.id === "string" ? parsed.id : undefined,
-    }
-  } catch {
-    return { data }
+const normalizeCopilotWebSocketEvent = (
+  event: ResponseStreamEvent,
+): boolean => {
+  if (event.type === "response.completed") {
+    logCopilotQuotaSnapshots(event.copilot_quota_snapshots)
   }
+  if (event.type !== "error" || !event.error) return false
+
+  consola.warn("Copilot responses websocket stream error:", event.error)
+  event.code = event.error.code
+  event.message = event.error.message
+  return true
 }

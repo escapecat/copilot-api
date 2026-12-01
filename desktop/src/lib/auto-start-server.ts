@@ -6,12 +6,14 @@ import type {
 } from '../types/ipc'
 
 export async function autoStartServer(
-  settings: Pick<DesktopSettings, 'autoStartServer' | 'lastPort'>,
+  settings: Pick<DesktopSettings, 'autoStartServer' | 'lastPort' | 'host'>,
   authStatus: AuthStatus,
   startServer: (
     port: number,
     authMode?: DesktopAuthMode,
+    host?: string,
   ) => Promise<ServerStatus>,
+  getServerStatus?: () => Promise<ServerStatus>,
 ): Promise<ServerStatus | undefined> {
   if (
     !settings.autoStartServer
@@ -22,7 +24,9 @@ export async function autoStartServer(
   }
 
   try {
-    return await startServer(settings.lastPort, authStatus.mode)
+    const currentStatus = await getServerStatus?.().catch(() => undefined)
+    if (currentStatus?.running) return currentStatus
+    return await startServer(settings.lastPort, authStatus.mode, settings.host)
   } catch (error) {
     return {
       running: false,

@@ -1,18 +1,42 @@
 import consola from "consola"
+import { randomUUID } from "node:crypto"
 import { getProxyForUrl } from "proxy-from-env"
 import { WebSocket } from "undici"
 
+import type { ResponsesStreamChunk } from "~/lib/http/responses-stream-event"
+import { createResponsesWebSocketInterruption } from "~/services/responses-websocket-interrupt"
+
+export interface PooledWebSocketConnection {
+  readonly id: string
+  readonly closed: boolean
+}
+
 export interface PooledWebSocketRequest<TPayload> {
   headers: Record<string, string>
+  // A downstream disconnect can interrupt an active response on a pooled socket.
+  interruptSignal?: AbortSignal
   payload: TPayload
+  // Refresh request metadata after the socket is ready, immediately before send.
+  preparePayload?: (
+    payload: TPayload,
+    connection?: PooledWebSocketConnection,
+  ) => TPayload
   poolKey: string
+  // Transport cancellation closes the underlying socket.
   signal?: AbortSignal
   url: string
 }
 
+// "continue": not a terminal chunk. "reuse": terminal, the socket may return to
+// the pool. "discard": terminal, the socket must be closed instead of pooled.
+export type PooledWebSocketTerminalDisposition =
+  | "continue"
+  | "discard"
+  | "reuse"
+
 export interface PooledWebSocketStreamOptions<TChunk> {
   createChunk: (data: string) => TChunk
-  isTerminalChunk: (chunk: TChunk) => boolean
+  getTerminalDisposition: (chunk: TChunk) => PooledWebSocketTerminalDisposition
   maxBufferedBytes: number
   maxBufferedMessages: number
   openErrorMessage: string
@@ -22,6 +46,10 @@ export interface PooledWebSocketStreamOptions<TChunk> {
   streamInactivityTimeoutMs: number
   terminalChunkMissingMessage: string
   unavailableErrorMessage?: string
+  // Largest outbound message, in bytes, that the upstream accepts. A bigger
+  // message is rejected before it is sent instead of being closed upstream
+  // without a terminal event.
+  maxMessageBytes?: number
 }
 
 type WebSocketInstance = InstanceType<typeof WebSocket>
@@ -34,7 +62,9 @@ const websocketPool = new Map<string, PooledWebSocketEntry>()
 const websocketActiveRequests = new Map<string, number>()
 
 interface PooledWebSocketEntry {
+  id: string
   closed: boolean
+  interruption?: ReturnType<typeof createResponsesWebSocketInterruption>
   idleMessageListener: WebSocketMessageListener | null
   idleTimer: ReturnType<typeof setTimeout> | null
   poolIdleTimeoutMs: number
@@ -75,6 +105,21 @@ export class ResponsesWebSocketBufferOverflowError extends Error {
     this.name = "ResponsesWebSocketBufferOverflowError"
   }
 }
+
+export class ResponsesWebSocketMessageTooLargeError extends Error {
+  // Clients such as Codex treat this code as a context-window error and stop
+  // retrying the identical request.
+  readonly code = "context_length_exceeded"
+
+  constructor(messageBytes: number, maxMessageBytes: number) {
+    super(
+      `The Responses request is ${formatMiB(messageBytes)} MiB, which exceeds the ${formatMiB(maxMessageBytes)} MiB limit of the GitHub Copilot Responses WebSocket. Compact the conversation or start a new one.`,
+    )
+    this.name = "ResponsesWebSocketMessageTooLargeError"
+  }
+}
+
+const formatMiB = (bytes: number): string => (bytes / (1024 * 1024)).toFixed(1)
 
 export class WebSocketMessageBuffer {
   private readonly entries: Array<BufferedWebSocketMessage | undefined> = []
@@ -149,48 +194,136 @@ export const createWebSocketUrl = (url: string): string => {
   return websocketUrl.toString()
 }
 
-export const createPooledWebSocketStream = <TPayload, TChunk>(
+export const createPooledWebSocketStream = <
+  TPayload,
+  TChunk extends ResponsesStreamChunk,
+>(
   request: PooledWebSocketRequest<TPayload>,
   options: PooledWebSocketStreamOptions<TChunk>,
 ): AsyncIterable<TChunk> => runPooledWebSocketRequest(request, options)
 
-const runPooledWebSocketRequest = async function* <TPayload, TChunk>(
+const runPooledWebSocketRequest = async function* <
+  TPayload,
+  TChunk extends ResponsesStreamChunk,
+>(
   request: PooledWebSocketRequest<TPayload>,
   options: PooledWebSocketStreamOptions<TChunk>,
 ): AsyncIterable<TChunk> {
+  const { interruptSignal, poolKey } = request
+  if (interruptSignal?.aborted) return
+  if (interruptSignal && getPooledWebSocketActiveRequestCount(poolKey) === 1) {
+    const waiting = websocketPool
+      .get(poolKey)
+      ?.interruption?.waitForRelease(interruptSignal)
+    if (waiting) {
+      await waiting
+      if (interruptSignal.aborted) return
+    }
+  }
   throwIfAborted(request.signal)
+  const previousEntry = websocketPool.get(poolKey)
+  const reusableExisting =
+    (
+      getPooledWebSocketActiveRequestCount(poolKey) === 0
+      && previousEntry
+      && !previousEntry.closed
+    ) ?
+      previousEntry
+    : undefined
+  let preflight: { payload: TPayload; message: string } | undefined
+  if (!reusableExisting && options.maxMessageBytes !== undefined) {
+    // A brand-new connection has no continuation state, so check size before opening it.
+    const prepared =
+      request.preparePayload?.(request.payload) ?? request.payload
+    const message = JSON.stringify(prepared)
+    const sizeError = getMessageSizeError(message, options.maxMessageBytes)
+    if (sizeError) throw sizeError
+    preflight = { payload: prepared, message }
+  }
   const { entry, pooled } = getPooledWebSocketRequestTarget(request, options)
-  const release = acquirePooledWebSocketEntry(request.poolKey, entry, pooled)
+  const release = acquirePooledWebSocketEntry(poolKey, entry, pooled)
+  let interruption: PooledWebSocketEntry["interruption"]
   let messageStream: WebSocketMessageStream | null = null
   let reusable = false
+  let terminalPendingAck = false
 
   try {
     const websocket = await getReadyPooledWebSocket(
-      request.poolKey,
+      poolKey,
       entry,
       pooled,
       options,
     )
     throwIfAborted(request.signal)
+    if (interruptSignal?.aborted) {
+      reusable = true
+      return
+    }
+    const payload =
+      request.preparePayload?.(request.payload, entry) ?? request.payload
+    const message =
+      preflight && payload === preflight.payload ?
+        preflight.message
+      : JSON.stringify(payload)
+    const sizeError =
+      preflight && payload === preflight.payload ?
+        undefined
+      : getMessageSizeError(message, options.maxMessageBytes)
+    if (sizeError) {
+      // An unsent request leaves the existing socket and its checkpoint intact.
+      reusable = entry === previousEntry
+      throw sizeError
+    }
+    if (pooled && interruptSignal) {
+      interruption = createResponsesWebSocketInterruption(
+        interruptSignal,
+        (message) => websocket.send(message),
+      )
+    }
+    const failureSignal = interruption?.failureSignal
+    const streamSignal =
+      request.signal && failureSignal ?
+        AbortSignal.any([request.signal, failureSignal])
+      : (request.signal ?? failureSignal)
     messageStream = createWebSocketMessageStream(
       websocket,
-      request.signal,
+      streamSignal,
       options,
     )
     messageStream.start()
-    websocket.send(JSON.stringify(request.payload))
+    websocket.send(message)
+    entry.interruption = interruption
+    interruption?.start()
 
     for await (const data of messageStream.iterable) {
+      if (failureSignal?.aborted) return
       const chunk = options.createChunk(data)
-      const isTerminal = options.isTerminalChunk(chunk)
+      if (interruption?.observe(chunk)) {
+        if (failureSignal?.aborted) return
+        if (terminalPendingAck && !interruption.awaitingAcknowledgement) {
+          reusable = true
+          return
+        }
+        continue
+      }
+      const disposition = options.getTerminalDisposition(chunk)
+      const isTerminal = disposition !== "continue"
       if (isTerminal) {
         messageStream.complete()
-        reusable = true
+        interruption?.complete()
+        terminalPendingAck =
+          disposition === "reuse"
+          && interruption?.awaitingAcknowledgement === true
+        reusable = disposition === "reuse" && !terminalPendingAck
+        // Drop the socket from the pool before yielding so no later request
+        // can pick it up while the consumer is still handling this chunk.
+        if (disposition === "discard")
+          removePooledWebSocketEntry(poolKey, entry)
       }
 
       yield chunk
 
-      if (isTerminal) {
+      if (isTerminal && !terminalPendingAck) {
         return
       }
     }
@@ -200,8 +333,26 @@ const runPooledWebSocketRequest = async function* <TPayload, TChunk>(
     throw toError(error)
   } finally {
     messageStream?.dispose()
-    if (!reusable) removePooledWebSocketEntry(request.poolKey, entry)
+    if (interruption?.failureSignal.aborted) reusable = false
+    entry.interruption = undefined
+    if (!reusable) removePooledWebSocketEntry(poolKey, entry)
     release(reusable)
+    interruption?.dispose()
+  }
+}
+
+const getMessageSizeError = (
+  message: string,
+  maxMessageBytes: number | undefined,
+): ResponsesWebSocketMessageTooLargeError | undefined => {
+  if (maxMessageBytes === undefined) return
+
+  const messageBytes = Buffer.byteLength(message)
+  if (messageBytes > maxMessageBytes) {
+    return new ResponsesWebSocketMessageTooLargeError(
+      messageBytes,
+      maxMessageBytes,
+    )
   }
 }
 
@@ -240,6 +391,7 @@ const createPooledWebSocketEntry = <TPayload, TChunk>(
     url: request.url,
   })
   const entry: PooledWebSocketEntry = {
+    id: randomUUID(),
     closed: false,
     idleMessageListener: null,
     idleTimer: null,
@@ -259,8 +411,11 @@ const createPooledWebSocketEntry = <TPayload, TChunk>(
         removePooledWebSocketEntry(request.poolKey, entry)
       })
     })
-    .catch(() => {
+    .catch((error: unknown) => {
       removePooledWebSocketEntry(request.poolKey, entry)
+      if (!request.signal?.aborted) {
+        consola.warn("", error)
+      }
     })
 
   return entry
@@ -417,7 +572,13 @@ const openWebSocket = async ({
 
     const proxy = typeof Bun === "undefined" ? undefined : getProxyUrl(url)
     const init = { headers, ...(proxy ? { proxy } : {}) }
-    const websocket = new WebSocket(url, init)
+    // Desktop bundles inline undici, bypassing Bun's native module replacement.
+    // Select Bun's native client explicitly so compression and proxy work there.
+    const WebSocketClient =
+      typeof Bun === "undefined" ? WebSocket : (
+        (globalThis.WebSocket as unknown as typeof WebSocket)
+      )
+    const websocket = new WebSocketClient(url, init)
     let settled = false
     const timer = setTimeout(() => {
       fail(new ResponsesWebSocketOpenTimeoutError(openTimeoutMs))
@@ -525,8 +686,12 @@ const createWebSocketMessageStream = <TChunk>(
     wake()
   }
 
-  const onClose = () => {
-    consola.debug("WebSocket closed")
+  const onClose = (event: CloseEvent) => {
+    consola.debug("WebSocket closed", {
+      code: event.code,
+      reason: event.reason,
+      wasClean: event.wasClean,
+    })
     closed = true
     clearInactivityTimer()
     wake()
@@ -603,11 +768,11 @@ const normalizeWebSocketMessageData = async (
 }
 
 const getWebSocketMessageSize = (data: unknown): number => {
-  if (typeof data === "string") return new TextEncoder().encode(data).byteLength
+  if (typeof data === "string") return Buffer.byteLength(data, "utf8")
   if (data instanceof ArrayBuffer) return data.byteLength
   if (ArrayBuffer.isView(data)) return data.byteLength
   if (isSized(data)) return data.size
-  return new TextEncoder().encode(String(data)).byteLength
+  return Buffer.byteLength(String(data), "utf8")
 }
 
 const isTextReadable = (

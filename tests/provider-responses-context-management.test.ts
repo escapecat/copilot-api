@@ -2,8 +2,16 @@ import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
 import { Hono } from "hono"
 
 import type { ResolvedProviderConfig } from "~/lib/config"
+import { installModelsDevCatalog } from "~/lib/catalog/models-dev-cache"
 import { state } from "~/lib/state"
-import type { ResponsesResult } from "~/lib/types/responses"
+import type { ResponsesPayload, ResponsesResult } from "~/lib/types/responses"
+import { encodeMessagesCompaction } from "~/routes/responses/messages-translation"
+import { COMPACTION_REPLAY_PROMPT } from "~/routes/responses/messages-translation/constants"
+import { codexResponsesDependencies } from "~/services/codex/create-responses"
+
+import { modelsDevCatalogFixture } from "./fixtures/models-dev-catalog"
+
+import { createResponsesResult } from "./fixtures/responses"
 
 let providerConfig: ResolvedProviderConfig | null = null
 
@@ -21,7 +29,11 @@ const { providerResponsesHandlerDependencies } = await import(
 const { responsesHandlerDependencies } = await import(
   "~/routes/responses/handler"
 )
+const { responsesMessagesDependencies } = await import(
+  "~/routes/responses/messages-handler"
+)
 const { responsesUtilsDependencies } = await import("~/routes/responses/utils")
+const { taskTitleDependencies } = await import("~/routes/responses/task-title")
 
 const defaultProviderMessagesHandlerDependencies = {
   ...providerMessagesHandlerDependencies,
@@ -30,30 +42,14 @@ const defaultProviderResponsesHandlerDependencies = {
   ...providerResponsesHandlerDependencies,
 }
 const defaultResponsesHandlerDependencies = { ...responsesHandlerDependencies }
+const defaultResponsesMessagesDependencies = {
+  ...responsesMessagesDependencies,
+}
 const defaultResponsesUtilsDependencies = { ...responsesUtilsDependencies }
+const defaultTaskTitleDependencies = { ...taskTitleDependencies }
 const originalFetch = globalThis.fetch
 
 const DB_PATH_ENV = "COPILOT_API_SQLITE_DB_PATH"
-
-const createResponsesResult = (model: string): ResponsesResult => ({
-  created_at: 0,
-  error: null,
-  id: "resp-test",
-  incomplete_details: null,
-  instructions: null,
-  metadata: null,
-  model,
-  object: "response",
-  output: [],
-  output_text: "",
-  parallel_tool_calls: false,
-  status: "completed",
-  temperature: null,
-  tool_choice: "auto",
-  tools: [],
-  top_p: null,
-  usage: null,
-})
 
 const parseJsonRequestBody = (body: unknown): unknown => {
   if (typeof body !== "string") {
@@ -133,10 +129,410 @@ afterEach(async () => {
     responsesHandlerDependencies,
     defaultResponsesHandlerDependencies,
   )
+  Object.assign(
+    responsesMessagesDependencies,
+    defaultResponsesMessagesDependencies,
+  )
   Object.assign(responsesUtilsDependencies, defaultResponsesUtilsDependencies)
+  Object.assign(taskTitleDependencies, defaultTaskTitleDependencies)
 
   await closeUsageStore()
   Reflect.deleteProperty(process.env, DB_PATH_ENV)
+})
+
+describe("OpenCode provider Responses forwarding", () => {
+  test.each(["codex", "xai"])(
+    "preserves PDF input and reasoning for OpenCode requests to %s",
+    async (provider) => {
+      const model = provider === "codex" ? "gpt-6-luna" : "grok-4.7"
+      const baseUrl = `https://${provider}.example`
+      providerConfig = {
+        apiKey: "provider-key",
+        authType: provider === "codex" ? "oauth2" : "authorization",
+        baseUrl,
+        models: { [model]: { reasoningEfforts: ["high"] } },
+        name: provider,
+        type: "openai-responses",
+      }
+      const originalAccessToken = state.codexAccessToken
+      const originalAccountId = state.codexAccountId
+      state.codexAccessToken = "synthetic-codex-token"
+      state.codexAccountId = "synthetic-account"
+      const payload: ResponsesPayload = {
+        model: `${provider}/${model}`,
+        reasoning: { effort: "high" },
+        input: [
+          {
+            type: "message",
+            role: "user",
+            content: [
+              {
+                type: "input_file",
+                file_data: "data:application/pdf;base64,pdf-data",
+                filename: "report.pdf",
+              },
+            ],
+          },
+        ],
+      }
+
+      try {
+        const response = await createApp().request("/v1/responses", {
+          body: JSON.stringify(payload),
+          headers: {
+            "content-type": "application/json",
+            "user-agent": "opencode/2.0.24",
+          },
+          method: "POST",
+        })
+
+        expect(response.status).toBe(200)
+        expect(fetchMock).toHaveBeenCalledTimes(1)
+        const [url, init] = fetchMock.mock.calls[0]
+        expect(url).toBe(
+          `${baseUrl}/${provider === "codex" ? "codex" : "v1"}/responses`,
+        )
+        const body = parseJsonRequestBody(init?.body) as ResponsesPayload
+        expect(body.model).toBe(model)
+        expect(body.input).toEqual(payload.input)
+        expect(body.reasoning).toEqual({ effort: "high", summary: "auto" })
+        expect(body).not.toHaveProperty("output_config")
+      } finally {
+        state.codexAccessToken = originalAccessToken
+        state.codexAccountId = originalAccountId
+      }
+    },
+  )
+
+  test("forwards OpenCode native compaction triggers through the regular Codex Responses endpoint", async () => {
+    const originalAccessToken = state.codexAccessToken
+    const originalAccountId = state.codexAccountId
+    const originalWebSocketEnabled =
+      codexResponsesDependencies.isResponsesApiWebSocketEnabled
+    providerConfig = {
+      apiKey: "provider-key",
+      authType: "oauth2",
+      baseUrl: "https://codex.example",
+      name: "codex",
+      type: "openai-responses",
+    }
+    state.codexAccessToken = "synthetic-codex-token"
+    state.codexAccountId = "synthetic-account"
+    codexResponsesDependencies.isResponsesApiWebSocketEnabled = () => false
+    responsesUtilsDependencies.isContextManagementEnabledForResponses = () =>
+      true
+    const result: ResponsesResult = {
+      ...createResponsesResult("gpt-6-luna"),
+      output: [
+        {
+          id: "cmp-opencode",
+          type: "compaction",
+          encrypted_content: "encrypted-opencode-checkpoint",
+        },
+      ],
+    }
+    fetchMock.mockImplementation(() =>
+      Promise.resolve(
+        new Response(
+          `event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: result })}\n\n`,
+          { headers: { "content-type": "text/event-stream" } },
+        ),
+      ),
+    )
+    const payload: ResponsesPayload = {
+      model: "codex/gpt-6-luna",
+      stream: true,
+      input: [
+        {
+          role: "user",
+          content: [{ type: "input_text", text: "Earlier work" }],
+        },
+        { type: "compaction_trigger" },
+      ],
+    }
+
+    try {
+      const response = await createApp().request("/v1/responses", {
+        body: JSON.stringify(payload),
+        headers: {
+          "content-type": "application/json",
+          "user-agent": "opencode/2.0.24",
+        },
+        method: "POST",
+      })
+      expect(response.status).toBe(200)
+      expect(await response.text()).toContain("encrypted-opencode-checkpoint")
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      const [url, init] = fetchMock.mock.calls[0]
+      expect(url).toBe("https://codex.example/codex/responses")
+      const body = parseJsonRequestBody(init?.body) as ResponsesPayload
+      expect(body.model).toBe("gpt-6-luna")
+      expect(body.input).toEqual(payload.input)
+      expect(body.context_management).toBeUndefined()
+      expect(body.stream).toBe(true)
+    } finally {
+      state.codexAccessToken = originalAccessToken
+      state.codexAccountId = originalAccountId
+      codexResponsesDependencies.isResponsesApiWebSocketEnabled =
+        originalWebSocketEnabled
+    }
+  })
+})
+
+describe("provider Responses reasoning summary defaults", () => {
+  for (const [path, model] of [
+    ["/v1/responses", "openai/gpt-test"],
+    ["/openai/v1/responses", "gpt-test"],
+  ]) {
+    test.each([false, true])(
+      `defaults summary for ${path} with stream=%s`,
+      async (stream) => {
+        fetchMock.mockImplementation((_url, init) => {
+          const body = parseJsonRequestBody(init?.body) as ResponsesPayload
+          const result = createResponsesResult(body.model)
+          return Promise.resolve(
+            body.stream ?
+              new Response(
+                `event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: result })}\n\n`,
+                { headers: { "content-type": "text/event-stream" } },
+              )
+            : Response.json(result),
+          )
+        })
+
+        const response = await createApp().request(path, {
+          body: JSON.stringify({
+            input: "hello",
+            model,
+            reasoning: { effort: "high" },
+            stream,
+          }),
+          headers: { "content-type": "application/json" },
+          method: "POST",
+        })
+        await response.text()
+
+        expect(response.status).toBe(200)
+        expect(fetchMock).toHaveBeenCalledTimes(1)
+        const body = parseJsonRequestBody(
+          fetchMock.mock.calls[0][1]?.body,
+        ) as ResponsesPayload
+        expect(body.reasoning).toEqual({ effort: "high", summary: "auto" })
+      },
+    )
+  }
+})
+
+describe("provider Responses reasoning context normalization", () => {
+  test.each<{
+    label: string
+    path: string
+    model: string
+    reasoning: ResponsesPayload["reasoning"]
+    expectedReasoning: ResponsesPayload["reasoning"]
+  }>([
+    {
+      label: "downgrades all_turns to auto for gpt-5.3-codex via /v1/responses",
+      path: "/v1/responses",
+      model: "openai/gpt-5.3-codex",
+      reasoning: { effort: "high", context: "all_turns" },
+      expectedReasoning: { effort: "high", context: "auto", summary: "auto" },
+    },
+    {
+      label:
+        "downgrades all_turns to auto for gpt-5.3-codex via /:provider/v1/responses",
+      path: "/openai/v1/responses",
+      model: "gpt-5.3-codex",
+      reasoning: { effort: "high", context: "all_turns" },
+      expectedReasoning: { effort: "high", context: "auto", summary: "auto" },
+    },
+    {
+      label: "preserves all_turns for gpt-5.6 via /v1/responses",
+      path: "/v1/responses",
+      model: "openai/gpt-5.6",
+      reasoning: { effort: "high", context: "all_turns" },
+      expectedReasoning: {
+        effort: "high",
+        context: "all_turns",
+        summary: "auto",
+      },
+    },
+    {
+      label: "preserves current_turn for gpt-5.3-codex",
+      path: "/openai/v1/responses",
+      model: "gpt-5.3-codex",
+      reasoning: { effort: "high", context: "current_turn" },
+      expectedReasoning: {
+        effort: "high",
+        context: "current_turn",
+        summary: "auto",
+      },
+    },
+  ])("$label", async ({ expectedReasoning, model, path, reasoning }) => {
+    fetchMock.mockImplementation((_url, init) => {
+      const body = parseJsonRequestBody(init?.body) as ResponsesPayload
+      return Promise.resolve(Response.json(createResponsesResult(body.model)))
+    })
+
+    const response = await createApp().request(path, {
+      body: JSON.stringify({
+        input: "hello",
+        model,
+        reasoning,
+      }),
+      headers: { "content-type": "application/json" },
+      method: "POST",
+    })
+    await response.text()
+
+    expect(response.status).toBe(200)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const body = parseJsonRequestBody(
+      fetchMock.mock.calls[0][1]?.body,
+    ) as ResponsesPayload
+    expect(body.reasoning).toEqual(expectedReasoning)
+  })
+})
+
+describe("Codex task title model routing on provider Responses", () => {
+  const taskTitlePrompt =
+    "Generate a concise, single-line task title of at most 36 characters and under five words where possible."
+  const titleInput = [
+    { role: "user", content: [{ type: "input_text", text: taskTitlePrompt }] },
+  ]
+
+  beforeEach(() => {
+    taskTitleDependencies.getSmallModelForProvider = (provider) =>
+      provider === "codex" ? "gpt-codex-small"
+      : provider === "copilot" ? "gpt-copilot-small"
+      : provider === "openai" ? "gpt-openai-small"
+      : undefined
+  })
+
+  for (const [name, path, requestedModel, input, userAgent, expectedModel] of [
+    [
+      "Codex provider",
+      "/codex/v1/responses",
+      "gpt-test",
+      titleInput,
+      "codex/1.0",
+      "gpt-codex-small",
+    ],
+    [
+      "Copilot provider",
+      "/copilot/v1/responses",
+      "gpt-test",
+      titleInput,
+      "codex/1.0",
+      "gpt-copilot-small",
+    ],
+    [
+      "configured third-party provider",
+      "/openai/v1/responses",
+      "gpt-test",
+      titleInput,
+      "codex/1.0",
+      "gpt-openai-small",
+    ],
+    [
+      "public provider alias",
+      "/v1/responses",
+      "openai/gpt-test",
+      titleInput,
+      "codex/1.0",
+      "gpt-openai-small",
+    ],
+    [
+      "non-Codex request",
+      "/openai/v1/responses",
+      "gpt-test",
+      titleInput,
+      "other-client/1.0",
+      "gpt-test",
+    ],
+    [
+      "unmatched input",
+      "/openai/v1/responses",
+      "gpt-test",
+      [
+        ...titleInput,
+        { role: "user", content: [{ type: "input_text", text: "Continue" }] },
+        { role: "user", content: [{ type: "input_text", text: "Again" }] },
+      ],
+      "codex/1.0",
+      "gpt-test",
+    ],
+  ] as const) {
+    test(`forwards ${expectedModel} for ${name}`, async () => {
+      const response = await createApp().request(path, {
+        body: JSON.stringify({ model: requestedModel, input }),
+        headers: {
+          "content-type": "application/json",
+          "user-agent": userAgent,
+        },
+        method: "POST",
+      })
+
+      expect(response.status).toBe(200)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      const [, init] = fetchMock.mock.calls[0]
+      const body = parseJsonRequestBody((init as RequestInit).body) as {
+        model: string
+      }
+      expect(body.model).toBe(expectedModel)
+    })
+  }
+
+  test("does not reuse another provider's small model", async () => {
+    providerConfig = { ...providerConfig!, name: "dashscope" }
+
+    const response = await createApp().request("/dashscope/v1/responses", {
+      body: JSON.stringify({ model: "gpt-test", input: titleInput }),
+      headers: {
+        "content-type": "application/json",
+        "user-agent": "codex/1.0",
+      },
+      method: "POST",
+    })
+
+    expect(response.status).toBe(200)
+    const [, init] = fetchMock.mock.calls[0]
+    const body = parseJsonRequestBody((init as RequestInit).body) as {
+      model: string
+    }
+    expect(body.model).toBe("gpt-test")
+  })
+
+  test("uses the configured small model as the public model for Messages fallback", async () => {
+    providerConfig = { ...providerConfig!, type: "anthropic" }
+    responsesMessagesDependencies.handleCompletionPayload = mock(() =>
+      Promise.resolve(
+        Response.json({
+          content: [{ type: "text", text: "Title" }],
+          id: "msg-title",
+          model: "gpt-openai-small",
+          role: "assistant",
+          stop_reason: "end_turn",
+          stop_sequence: null,
+          type: "message",
+          usage: { input_tokens: 5, output_tokens: 1 },
+        }),
+      ),
+    )
+
+    const response = await createApp().request("/openai/v1/responses", {
+      body: JSON.stringify({ model: "gpt-test", input: titleInput }),
+      headers: {
+        "content-type": "application/json",
+        "user-agent": "codex/1.0",
+      },
+      method: "POST",
+    })
+
+    expect(response.status).toBe(200)
+    const body = (await response.json()) as ResponsesResult
+    expect(body.model).toBe("gpt-openai-small")
+  })
 })
 
 describe("provider Responses context management", () => {
@@ -238,56 +634,42 @@ describe("provider Responses context management", () => {
     ])
   })
 
-  test("does not add context management for non-GPT Responses models", async () => {
-    responsesUtilsDependencies.isContextManagementEnabledForResponses = () =>
-      true
+  test.each(["grok-4.5", "gpt-5.6-sol", "gpt-6"])(
+    "preserves history and disables context management for %s even when enabled",
+    async (model) => {
+      responsesUtilsDependencies.isContextManagementEnabledForResponses = () =>
+        true
+      const input = [
+        { content: "older", role: "user" },
+        { encrypted_content: "cipher", id: "compaction-1", type: "compaction" },
+        { content: "latest", role: "user" },
+      ]
+      const response = await createApp().request("/v1/responses", {
+        body: JSON.stringify({ input, model: "openai/" + model }),
+        headers: { "content-type": "application/json" },
+        method: "POST",
+      })
 
-    const app = createApp()
-    const response = await app.request("/v1/responses", {
-      body: JSON.stringify({
-        input: [
-          {
-            content: "older",
-            role: "user",
-          },
-          {
-            encrypted_content: "cipher",
-            id: "compaction-1",
-            type: "compaction",
-          },
-          {
-            content: "latest",
-            role: "user",
-          },
-        ],
-        model: "openai/grok-4.5",
-      }),
-      headers: {
-        "content-type": "application/json",
-      },
-      method: "POST",
-    })
-
-    expect(response.status).toBe(200)
-    expect(fetchMock).toHaveBeenCalledTimes(1)
-
-    const [, init] = fetchMock.mock.calls[0]
-    const body = parseJsonRequestBody((init as RequestInit).body) as {
-      context_management?: unknown
-      input: Array<unknown>
-    }
-
-    expect(body.context_management).toBeUndefined()
-    expect(body.input).toHaveLength(3)
-  })
+      expect(response.status).toBe(200)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      const [, init] = fetchMock.mock.calls[0]
+      const body = parseJsonRequestBody((init as RequestInit).body) as {
+        context_management?: unknown
+        input: Array<unknown>
+      }
+      expect(body.context_management).toBeUndefined()
+      expect(body.input).toEqual(input)
+    },
+  )
 
   test("normalizes Grok effort across the Codex Messages fallback", async () => {
+    installModelsDevCatalog(modelsDevCatalogFixture)
     providerConfig = {
       apiKey: "provider-key",
       authType: "authorization",
       baseUrl: "https://openai-responses.example",
       models: {
-        "grok-4.5": {},
+        "grok-4.7": {},
       },
       name: "opencode-go",
       type: "openai-responses",
@@ -297,7 +679,7 @@ describe("provider Responses context management", () => {
     const response = await app.request("/opencode-go/v1/responses", {
       body: JSON.stringify({
         input: "hello",
-        model: "grok-4.5",
+        model: "grok-4.7",
         reasoning: { effort: "max" },
       }),
       headers: {
@@ -314,7 +696,7 @@ describe("provider Responses context management", () => {
     const body = parseJsonRequestBody((init as RequestInit).body) as {
       reasoning?: { effort?: string }
     }
-    expect(body.reasoning?.effort).toBe("high")
+    expect(body.reasoning?.effort).toBe("xhigh")
   })
 
   for (const effort of ["none", "low", "max", "turbo"] as const) {
@@ -343,92 +725,6 @@ describe("provider Responses context management", () => {
     })
   }
 
-  test("disables context management for gpt-5.6 models even when responses is enabled", async () => {
-    responsesUtilsDependencies.isContextManagementEnabledForResponses = () =>
-      true
-
-    const app = createApp()
-    const response = await app.request("/v1/responses", {
-      body: JSON.stringify({
-        input: [
-          {
-            content: "older",
-            role: "user",
-          },
-          {
-            encrypted_content: "cipher",
-            id: "compaction-1",
-            type: "compaction",
-          },
-          {
-            content: "latest",
-            role: "user",
-          },
-        ],
-        model: "openai/gpt-5.6-sol",
-      }),
-      headers: {
-        "content-type": "application/json",
-      },
-      method: "POST",
-    })
-
-    expect(response.status).toBe(200)
-    expect(fetchMock).toHaveBeenCalledTimes(1)
-
-    const [, init] = fetchMock.mock.calls[0]
-    const body = parseJsonRequestBody((init as RequestInit).body) as {
-      context_management?: unknown
-      input: Array<unknown>
-    }
-
-    expect(body.context_management).toBeUndefined()
-    expect(body.input).toHaveLength(3)
-  })
-
-  test("disables context management for gpt-6 models even when responses is enabled", async () => {
-    responsesUtilsDependencies.isContextManagementEnabledForResponses = () =>
-      true
-
-    const app = createApp()
-    const response = await app.request("/v1/responses", {
-      body: JSON.stringify({
-        input: [
-          {
-            content: "older",
-            role: "user",
-          },
-          {
-            encrypted_content: "cipher",
-            id: "compaction-1",
-            type: "compaction",
-          },
-          {
-            content: "latest",
-            role: "user",
-          },
-        ],
-        model: "openai/gpt-6",
-      }),
-      headers: {
-        "content-type": "application/json",
-      },
-      method: "POST",
-    })
-
-    expect(response.status).toBe(200)
-    expect(fetchMock).toHaveBeenCalledTimes(1)
-
-    const [, init] = fetchMock.mock.calls[0]
-    const body = parseJsonRequestBody((init as RequestInit).body) as {
-      context_management?: unknown
-      input: Array<unknown>
-    }
-
-    expect(body.context_management).toBeUndefined()
-    expect(body.input).toHaveLength(3)
-  })
-
   test("supports the provider-scoped responses route", async () => {
     const app = createApp()
     const response = await app.request("/openai/v1/responses", {
@@ -454,6 +750,184 @@ describe("provider Responses context management", () => {
     }
     expect(body.model).toBe("gpt-test")
     expect((init as RequestInit).signal).toBeInstanceOf(AbortSignal)
+  })
+
+  test("forwards safe Codex HTTP response headers", async () => {
+    const originalCodexAccessToken = state.codexAccessToken
+    const originalCodexAccountId = state.codexAccountId
+    providerConfig = {
+      apiKey: "",
+      authType: "oauth2",
+      baseUrl: "https://chatgpt.example/backend-api",
+      models: { "gpt-test": {} },
+      name: "codex",
+      type: "openai-responses",
+    }
+    state.codexAccessToken = "synthetic-codex-token"
+    state.codexAccountId = "synthetic-account"
+    fetchMock.mockImplementation((_url, init) => {
+      const body = parseJsonRequestBody(init?.body) as { model: string }
+      const headers = new Headers({
+        connection: "keep-alive",
+        "content-encoding": "gzip",
+        "content-length": "9999",
+        "openai-processing-ms": "42",
+        "transfer-encoding": "chunked",
+        "x-codex-turn-state": "turn-state-http-123",
+        "x-request-id": "request-http-123",
+      })
+      headers.append("set-cookie", "session=a; Path=/")
+      headers.append("set-cookie", "affinity=b; Path=/")
+      return Promise.resolve(
+        new Response(JSON.stringify(createResponsesResult(body.model)), {
+          headers,
+        }),
+      )
+    })
+
+    try {
+      const response = await createApp().request("/codex/v1/responses", {
+        body: JSON.stringify({ input: "hello", model: "gpt-test" }),
+        headers: { "content-type": "application/json" },
+        method: "POST",
+      })
+
+      expect(response.status).toBe(200)
+      expect(response.headers.get("x-codex-turn-state")).toBe(
+        "turn-state-http-123",
+      )
+      expect(response.headers.get("x-request-id")).toBe("request-http-123")
+      expect(response.headers.get("openai-processing-ms")).toBe("42")
+      expect(response.headers.has("connection")).toBe(false)
+      expect(response.headers.has("content-encoding")).toBe(false)
+      expect(response.headers.has("content-length")).toBe(false)
+      expect(response.headers.has("transfer-encoding")).toBe(false)
+    } finally {
+      state.codexAccessToken = originalCodexAccessToken
+      state.codexAccountId = originalCodexAccountId
+    }
+  })
+
+  test("does not forward Codex HTTP response headers on upstream errors", async () => {
+    const originalCodexAccessToken = state.codexAccessToken
+    const originalCodexAccountId = state.codexAccountId
+    providerConfig = {
+      apiKey: "",
+      authType: "oauth2",
+      baseUrl: "https://chatgpt.example/backend-api",
+      models: { "gpt-test": {} },
+      name: "codex",
+      type: "openai-responses",
+    }
+    state.codexAccessToken = "synthetic-codex-token"
+    state.codexAccountId = "synthetic-account"
+    fetchMock.mockImplementation(() =>
+      Promise.resolve(
+        new Response("upstream denied", {
+          headers: {
+            "set-cookie": "upstream-session=secret; Path=/",
+            "www-authenticate": "Bearer realm=upstream",
+            "x-upstream-private": "do-not-forward",
+          },
+          status: 401,
+        }),
+      ),
+    )
+
+    try {
+      const response = await createApp().request("/codex/v1/responses", {
+        body: JSON.stringify({ input: "hello", model: "gpt-test" }),
+        headers: { "content-type": "application/json" },
+        method: "POST",
+      })
+
+      expect(response.status).toBe(401)
+      expect(response.headers.get("set-cookie")).toBeNull()
+      expect(response.headers.get("www-authenticate")).toBeNull()
+      expect(response.headers.get("x-upstream-private")).toBeNull()
+    } finally {
+      state.codexAccessToken = originalCodexAccessToken
+      state.codexAccountId = originalCodexAccountId
+    }
+  })
+
+  test("closes an unterminated provider Responses stream with response.failed", async () => {
+    const created = {
+      response: createResponsesResult("gpt-test"),
+      sequence_number: 0,
+      type: "response.created",
+    }
+    fetchMock.mockImplementation(() =>
+      Promise.resolve(
+        new Response(
+          `event: response.created\ndata: ${JSON.stringify(created)}\n\n`,
+          {
+            headers: { "content-type": "text/event-stream" },
+            status: 200,
+          },
+        ),
+      ),
+    )
+
+    const response = await createApp().request("/openai/v1/responses", {
+      body: JSON.stringify({ input: "hello", model: "gpt-test", stream: true }),
+      headers: { "content-type": "application/json" },
+      method: "POST",
+    })
+
+    expect(response.status).toBe(200)
+    const events = (await response.text())
+      .split("\n")
+      .filter((line) => line.startsWith("data: "))
+      .map((line) => JSON.parse(line.slice(6)) as { type: string })
+    expect(events.map((event) => event.type)).toEqual([
+      "response.created",
+      "response.failed",
+    ])
+  })
+
+  test("filters unsafe headers on initial provider Responses stream error events", async () => {
+    const errorEvent = {
+      code: "rate_limit",
+      error: { code: "rate_limit", message: "Too many requests" },
+      headers: {
+        connection: "keep-alive",
+        "proxy-authenticate": "Basic",
+        "retry-after": "5",
+        "set-cookie": "upstream-session=secret; Path=/",
+        "transfer-encoding": "chunked",
+        "x-models-etag": 'W/"etag"',
+        "x-request-id": "req-err-1",
+      },
+      message: "Too many requests",
+      param: null,
+      sequence_number: 0,
+      status_code: 429,
+      type: "error",
+    }
+    fetchMock.mockImplementation(() =>
+      Promise.resolve(
+        new Response(`event: error\ndata: ${JSON.stringify(errorEvent)}\n\n`, {
+          headers: { "content-type": "text/event-stream" },
+          status: 200,
+        }),
+      ),
+    )
+
+    const response = await createApp().request("/openai/v1/responses", {
+      body: JSON.stringify({ input: "hello", model: "gpt-test", stream: true }),
+      headers: { "content-type": "application/json" },
+      method: "POST",
+    })
+
+    expect(response.status).toBe(429)
+    expect(response.headers.get("retry-after")).toBe("5")
+    expect(response.headers.get("x-request-id")).toBe("req-err-1")
+    expect(response.headers.get("set-cookie")).toBeNull()
+    expect(response.headers.get("proxy-authenticate")).toBeNull()
+    expect(response.headers.get("x-models-etag")).toBeNull()
+    expect(response.headers.has("connection")).toBe(false)
+    expect(response.headers.has("transfer-encoding")).toBe(false)
   })
 
   test("keeps codex-prefixed provider models on the native Responses route for Codex clients", async () => {
@@ -494,9 +968,10 @@ describe("provider Responses context management", () => {
     })
   })
 
-  test("propagates provider-scoped client cancellation upstream without a 500", async () => {
+  test("drains provider-scoped requests after client cancellation", async () => {
     let upstreamSignal: AbortSignal | undefined
     const upstreamStarted = createDeferred()
+    const upstreamCompletion = createResponseDeferred()
     fetchMock.mockImplementation((_url, init) => {
       const signal = init?.signal
       if (!(signal instanceof AbortSignal)) {
@@ -504,26 +979,7 @@ describe("provider Responses context management", () => {
       }
       upstreamSignal = signal
       upstreamStarted.resolve()
-      return new Promise<Response>((_resolve, reject) => {
-        if (signal.aborted) {
-          reject(
-            signal.reason instanceof Error ?
-              signal.reason
-            : new Error("Provider request aborted"),
-          )
-          return
-        }
-        signal.addEventListener(
-          "abort",
-          () =>
-            reject(
-              signal.reason instanceof Error ?
-                signal.reason
-              : new Error("Provider request aborted"),
-            ),
-          { once: true },
-        )
-      })
+      return upstreamCompletion.promise
     })
     const controller = new AbortController()
     const responsePromise = createApp().fetch(
@@ -537,17 +993,20 @@ describe("provider Responses context management", () => {
     await upstreamStarted.promise
 
     controller.abort()
+    expect(upstreamSignal?.aborted).toBe(false)
+    upstreamCompletion.resolve(createJsonResponsesResponse("gpt-test"))
 
     const response = await responsePromise
-    expect(upstreamSignal?.aborted).toBe(true)
-    expect(response.status).toBe(499)
+    expect(response.status).toBe(200)
+    expect(upstreamSignal?.aborted).toBe(false)
   })
 
-  test("propagates provider-prefixed Codex cancellation upstream", async () => {
+  test("drains provider-prefixed Codex requests after client cancellation", async () => {
     const originalCodexAccessToken = state.codexAccessToken
     const originalCodexAccountId = state.codexAccountId
     let upstreamSignal: AbortSignal | undefined
     const upstreamStarted = createDeferred()
+    const upstreamCompletion = createResponseDeferred()
     providerConfig = {
       apiKey: "",
       authType: "oauth2",
@@ -566,18 +1025,7 @@ describe("provider Responses context management", () => {
       }
       upstreamSignal = signal
       upstreamStarted.resolve()
-      return new Promise<Response>((_resolve, reject) => {
-        signal.addEventListener(
-          "abort",
-          () =>
-            reject(
-              signal.reason instanceof Error ?
-                signal.reason
-              : new Error("Codex request aborted"),
-            ),
-          { once: true },
-        )
-      })
+      return upstreamCompletion.promise
     })
 
     try {
@@ -593,10 +1041,12 @@ describe("provider Responses context management", () => {
       await upstreamStarted.promise
 
       controller.abort()
+      expect(upstreamSignal?.aborted).toBe(false)
+      upstreamCompletion.resolve(createJsonResponsesResponse("gpt-test"))
 
       const response = await responsePromise
-      expect(upstreamSignal?.aborted).toBe(true)
-      expect(response.status).toBe(499)
+      expect(response.status).toBe(200)
+      expect(upstreamSignal?.aborted).toBe(false)
     } finally {
       state.codexAccessToken = originalCodexAccessToken
       state.codexAccountId = originalCodexAccountId
@@ -859,6 +1309,158 @@ describe("provider Responses context management", () => {
   })
 })
 
+describe("provider Responses Messages compaction replay", () => {
+  test.each(["/v1/responses", "/openai/v1/responses"])(
+    "restores summary text after context pruning on %s",
+    async (endpoint) => {
+      responsesUtilsDependencies.isContextManagementEnabledForResponses = () =>
+        true
+      const summary =
+        "DeepSeek completed the investigation; the next action reads a file."
+      const action = {
+        type: "message",
+        role: "user",
+        content: "Review the action",
+      }
+      const response = await createApp().request(endpoint, {
+        body: JSON.stringify({
+          model: endpoint === "/v1/responses" ? "openai/gpt-test" : "gpt-test",
+          input: [
+            { role: "user", content: "Superseded history" },
+            {
+              type: "compaction",
+              id: "cmp-deepseek",
+              encrypted_content: encodeMessagesCompaction(summary),
+            },
+            action,
+          ],
+        }),
+        headers: { "content-type": "application/json" },
+        method: "POST",
+      })
+
+      expect(response.status).toBe(200)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      const body = parseJsonRequestBody(
+        fetchMock.mock.calls[0][1]?.body,
+      ) as ResponsesPayload
+      expect(body.context_management).toEqual([
+        { type: "compaction", compact_threshold: 160000 },
+      ])
+      expect(body.input).toEqual([
+        {
+          type: "message",
+          role: "user",
+          content: `${COMPACTION_REPLAY_PROMPT}${summary}`,
+        },
+        action,
+      ])
+    },
+  )
+})
+
+describe("provider Responses reasoning transport isolation", () => {
+  test("keeps only Messages reasoning when falling back to an Anthropic provider", async () => {
+    providerConfig = {
+      apiKey: "provider-key",
+      authType: "x-api-key",
+      baseUrl: "https://anthropic.example",
+      models: { "claude-test": {} },
+      name: "anthropic",
+      type: "anthropic",
+    }
+    fetchMock.mockImplementation(() =>
+      Promise.resolve(
+        Response.json({
+          content: [{ type: "text", text: "done" }],
+          id: "msg-switch",
+          model: "claude-test",
+          role: "assistant",
+          stop_reason: "end_turn",
+          stop_sequence: null,
+          type: "message",
+          usage: { input_tokens: 8, output_tokens: 2 },
+        }),
+      ),
+    )
+
+    const response = await createApp().request("/v1/responses", {
+      body: JSON.stringify({
+        model: "anthropic/claude-test",
+        input: [
+          {
+            id: "rs_native",
+            type: "reasoning",
+            summary: [],
+            encrypted_content: "native-reasoning",
+          },
+          { role: "assistant", type: "message", content: "Visible answer" },
+          {
+            id: "rs_messages__a1",
+            type: "reasoning",
+            summary: [],
+            encrypted_content: "messages-reasoning",
+          },
+          { role: "user", type: "message", content: "Continue" },
+        ],
+      }),
+      headers: { "content-type": "application/json" },
+      method: "POST",
+    })
+
+    expect(response.status).toBe(200)
+    const [, init] = fetchMock.mock.calls[0] ?? []
+    const body = parseJsonRequestBody((init as RequestInit).body) as {
+      messages: Array<{ content: unknown }>
+    }
+    const blocks = body.messages.flatMap((message) =>
+      Array.isArray(message.content) ?
+        (message.content as Array<Record<string, unknown>>)
+      : [],
+    )
+    const signatures = blocks
+      .filter((block) => block.type === "thinking")
+      .map((block) => block.signature)
+    expect(signatures).toEqual(["messages-reasoning"])
+    expect(blocks).toContainEqual({ type: "text", text: "Visible answer" })
+  })
+
+  test("drops Messages reasoning when forwarding to an openai-responses provider", async () => {
+    const response = await createApp().request("/v1/responses", {
+      body: JSON.stringify({
+        model: "openai/gpt-test",
+        input: [
+          {
+            id: "rs_native",
+            type: "reasoning",
+            summary: [],
+            encrypted_content: "native-reasoning",
+          },
+          {
+            id: "rs_messages__a1",
+            type: "reasoning",
+            summary: [],
+            encrypted_content: "messages-reasoning",
+          },
+          { role: "user", type: "message", content: "Continue" },
+        ],
+      }),
+      headers: { "content-type": "application/json" },
+      method: "POST",
+    })
+
+    expect(response.status).toBe(200)
+    const [, init] = fetchMock.mock.calls[0] ?? []
+    const body = parseJsonRequestBody((init as RequestInit).body) as {
+      input: Array<Record<string, unknown>>
+    }
+    const reasoningIds = body.input
+      .filter((item) => item.type === "reasoning")
+      .map((item) => item.id)
+    expect(reasoningIds).toEqual(["rs_native"])
+  })
+})
+
 const createDeferred = (): {
   promise: Promise<void>
   resolve: () => void
@@ -869,3 +1471,19 @@ const createDeferred = (): {
   })
   return { promise, resolve }
 }
+
+const createResponseDeferred = (): {
+  promise: Promise<Response>
+  resolve: (response: Response) => void
+} => {
+  let resolve!: (response: Response) => void
+  const promise = new Promise<Response>((deferredResolve) => {
+    resolve = deferredResolve
+  })
+  return { promise, resolve }
+}
+
+const createJsonResponsesResponse = (model: string): Response =>
+  new Response(JSON.stringify(createResponsesResult(model)), {
+    headers: { "content-type": "application/json" },
+  })

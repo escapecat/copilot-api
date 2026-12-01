@@ -2,9 +2,10 @@ import { events } from "fetch-event-stream"
 import type { Context } from "hono"
 import { streamSSE } from "hono/streaming"
 
-import { COMPACT_REQUEST } from "~/lib/compact"
+import { COMPACT_REQUEST } from "~/lib/http/compact"
 import { createHandlerLogger, debugJson } from "~/lib/logger"
-import type { SubagentMarker } from "~/lib/subagent"
+import { writeSSEIfConnected } from "~/lib/http/sse"
+import type { SubagentMarker } from "~/lib/http/subagent"
 import type { AnthropicResponse } from "~/lib/types/anthropic"
 import type { ResponsesPayload } from "~/lib/types/responses"
 import { handleCompletionPayload } from "~/routes/messages/handler"
@@ -39,6 +40,15 @@ export async function handleResponsesViaMessages(
   },
 ): Promise<Response> {
   try {
+    if (
+      isCodexUserAgent(c.req.header("user-agent"))
+      && options.targetModel.toLowerCase().includes("mimo-v2.6")
+    ) {
+      throw new ResponsesMessagesTranslationError(
+        "MiMo v2.6 cannot return valid Codex custom tool responses. Please switch models.",
+      )
+    }
+
     const translation = translateResponsesToMessages(
       { ...options.payload, model: options.publicModel },
       {
@@ -102,7 +112,7 @@ export async function handleResponsesViaMessages(
     }
     return streamSSE(c, async (stream) => {
       for (const event of responsesResultToStreamEvents(result)) {
-        await stream.writeSSE({
+        await writeSSEIfConnected(stream, {
           event: event.type,
           data: JSON.stringify(event),
         })
@@ -135,7 +145,7 @@ function streamTranslatedMessagesEvents(
       context,
     )) {
       debugJson(logger, "Translated Responses stream event:", event)
-      await stream.writeSSE({
+      await writeSSEIfConnected(stream, {
         event: event.type,
         data: JSON.stringify(event),
       })

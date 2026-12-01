@@ -1,7 +1,10 @@
 import { defineConfig } from "tsdown"
 
 export default defineConfig({
-  entry: ["src/main.ts"],
+  entry: {
+    main: "src/main.ts",
+    "usage-worker": "src/lib/token-usage/worker.ts",
+  },
 
   format: ["esm"],
   target: "es2022",
@@ -9,9 +12,12 @@ export default defineConfig({
 
   sourcemap: true,
   clean: true,
-  removeNodeProtocol: false,
+  fixedExtension: false,
+  nodeProtocol: false,
 
-  noExternal: () => true,
+  deps: {
+    alwaysBundle: () => true,
+  },
 
   env: {
     NODE_ENV: "production",

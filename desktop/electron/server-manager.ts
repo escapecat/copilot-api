@@ -1,22 +1,44 @@
 import { utilityProcess, app } from 'electron'
-import type { UtilityProcess } from 'electron'
+import childProcess from 'node:child_process'
+import type { EventEmitter } from 'node:events'
 import net from 'node:net'
 import path from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 
-import type { DesktopProxySettings, ServerStatus } from '../src/types/ipc'
+import type {
+  DesktopProxySettings,
+  ServerLogRecord,
+  ServerRuntime,
+  ServerStatus,
+} from '../src/types/ipc'
+import {
+  DEFAULT_SERVER_HOST,
+  formatServerUrl,
+  isInvalidBindErrorCode,
+  normalizeServerHostname,
+  resolveClientHostnameOrDefault,
+} from '../../src/lib/http/server-host'
 import { applyDesktopProxySettingsToEnv } from './electron-proxy-config'
+import { detectBunRuntime } from './bun-runtime'
 import { tMain } from './i18n'
-import { buildServerStartArgs } from './server-start-args'
+import { buildServerStartArgs, buildServerStartEnv } from './server-start-args'
+import { appendServerLog } from '../shared/server-logs'
 
-let serverProcess: UtilityProcess | null = null
+interface ServerProcess extends EventEmitter {
+  stdout: NodeJS.ReadableStream | null
+  stderr: NodeJS.ReadableStream | null
+  kill: (signal?: NodeJS.Signals) => boolean
+}
+
+let serverProcess: ServerProcess | null = null
+let lifecycleQueue: Promise<void> = Promise.resolve()
 let currentPort = 4141
+let currentHost = ''
 let statusCallback: ((status: ServerStatus) => void) | null = null
-let logCallback: ((log: string) => void) | null = null
-// Ring buffer for logs, capped at 2000 entries for log panel replay.
-const LOG_BUFFER_MAX = 2000
-const STOP_TIMEOUT_MS = 5000
-const logBuffer: string[] = []
+let logCallback: ((log: ServerLogRecord) => void) | null = null
+const STOP_TIMEOUT_MS = 7000 // Leave time for cleanup after the default 5s drain.
+let nextLogSequence = 0
+const serverLogs: ServerLogRecord[] = []
 const ESC_CHAR_CODE = 27
 const BEL_CHAR_CODE = 7
 const CSI_CHAR_CODE = 0x9b
@@ -111,12 +133,13 @@ function stripAnsi(input: string): string {
 }
 
 function emitLog(message: string): void {
-  const sanitizedMessage = stripAnsi(message)
-  if (sanitizedMessage.length === 0) return
+  const text = stripAnsi(message)
+  if (text.length === 0) return
 
-  logBuffer.push(sanitizedMessage)
-  if (logBuffer.length > LOG_BUFFER_MAX) logBuffer.shift()
-  logCallback?.(sanitizedMessage)
+  nextLogSequence += 1
+  const log = { sequence: nextLogSequence, text }
+  appendServerLog(serverLogs, log)
+  logCallback?.(log)
 }
 
 function createLogStream() {
@@ -139,20 +162,29 @@ export function onStatusChange(cb: (status: ServerStatus) => void): void {
   statusCallback = cb
 }
 
-export function onLog(cb: (log: string) => void): void {
+export function onLog(cb: (log: ServerLogRecord) => void): void {
   logCallback = cb
 }
 
-function checkPortAvailable(port: number): Promise<boolean> {
+type PortProbeResult = { available: true } | { available: false; code?: string }
+
+function checkPortAvailable(
+  port: number,
+  hostname: string,
+): Promise<PortProbeResult> {
   return new Promise((resolve) => {
     const server = net.createServer()
-    server.once('error', () => resolve(false))
+    server.once('error', (err: NodeJS.ErrnoException) =>
+      resolve({ available: false, code: err?.code }),
+    )
     server.once('listening', () => {
       server.close()
-      resolve(true)
+      resolve({ available: true })
     })
-    // Bind to 0.0.0.0 to check whether the port is occupied on any interface.
-    server.listen(port, '0.0.0.0')
+    // Probe the address the server process will actually bind. A wildcard
+    // probe refuses hosts the server could still bind (::1 or 127.0.0.1 while
+    // another process holds 0.0.0.0) and misses loopback-only listeners.
+    server.listen(port, hostname)
   })
 }
 
@@ -164,54 +196,161 @@ function getServerPath(): string {
   return path.join(app.getAppPath(), '..', 'dist', 'main.js')
 }
 
-export async function startServer(
+interface ServerStartOptions {
+  runtime?: ServerRuntime
+  verbose?: boolean
+  showToken?: boolean
+  host?: string
+  proxy?: DesktopProxySettings
+}
+
+function serializeServerLifecycle<T>(operation: () => Promise<T>): Promise<T> {
+  const result = lifecycleQueue.then(operation)
+  lifecycleQueue = result.then(
+    () => undefined,
+    () => undefined,
+  )
+  return result
+}
+
+export function startServer(
   port: number,
-  token: string | null,
-  serverOptions?: {
-    verbose?: boolean
-    showToken?: boolean
-    proxy?: DesktopProxySettings
-  },
+  serverOptions?: ServerStartOptions,
 ): Promise<ServerStatus> {
-  const available = await checkPortAvailable(port)
-  if (!available) {
+  return serializeServerLifecycle(() =>
+    startServerUnlocked(port, serverOptions),
+  )
+}
+
+async function startServerUnlocked(
+  port: number,
+  serverOptions?: ServerStartOptions,
+): Promise<ServerStatus> {
+  const host = serverOptions?.host?.trim() ?? ''
+  let bindHostname: string
+  try {
+    bindHostname = host ? normalizeServerHostname(host) : DEFAULT_SERVER_HOST
+  } catch {
+    return {
+      running: false,
+      error: await tMain('server.invalidHost'),
+    }
+  }
+  // Resolve the runtime before stopping a healthy server. Never use an old Bun.
+  const bun =
+    serverOptions?.runtime !== 'node' ? await detectBunRuntime() : null
+  // Use an ephemeral port to validate a changed host without conflicting
+  // with our own listener during a same-port restart.
+  const portChanged = port !== currentPort
+  if (serverProcess && (portChanged || host !== currentHost)) {
+    const preProbe = await checkPortAvailable(
+      portChanged ? port : 0,
+      bindHostname,
+    )
+    if (!preProbe.available) {
+      if (!portChanged || isInvalidBindErrorCode(preProbe.code)) {
+        return {
+          running: false,
+          error: await tMain('server.invalidHost'),
+        }
+      }
+      return {
+        running: false,
+        error: await tMain('server.portInUse', { port }),
+      }
+    }
+  }
+
+  const restarting = serverProcess !== null
+  if (restarting) {
+    statusCallback?.({ running: false, restarting: true })
+  }
+
+  try {
+    // A planned restart must not emit an unexpected-stop event.
+    await stopServerProcess(false)
+    const status = await launchServer(
+      port,
+      host,
+      bindHostname,
+      serverOptions,
+      bun,
+    )
+    if (status.running || restarting) statusCallback?.(status)
+    return status
+  } catch (error) {
+    if (restarting) {
+      statusCallback?.({
+        running: false,
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
+    throw error
+  }
+}
+
+async function launchServer(
+  port: number,
+  host: string,
+  bindHostname: string,
+  serverOptions?: ServerStartOptions,
+  bun?: Awaited<ReturnType<typeof detectBunRuntime>> | null,
+): Promise<ServerStatus> {
+  const probe = await checkPortAvailable(port, bindHostname)
+  if (!probe.available) {
+    if (isInvalidBindErrorCode(probe.code)) {
+      return {
+        running: false,
+        error: await tMain('server.invalidHost'),
+      }
+    }
     return {
       running: false,
       error: await tMain('server.portInUse', { port }),
     }
   }
 
-  if (serverProcess) {
-    await stopServer()
-  }
+  // Drop the previous run. Sequence numbers keep increasing so a viewer can
+  // tell the new lines from ones it already cleared.
+  serverLogs.length = 0
 
-  currentPort = port
-
-  // Clear the previous log buffer before each new server start.
-  logBuffer.length = 0
-
-  const env: NodeJS.ProcessEnv = {
-    ...process.env,
-    NODE_ENV: 'production',
-  }
+  const env = buildServerStartEnv(process.env)
   const proxyEnabled =
     serverOptions?.proxy ?
       applyDesktopProxySettingsToEnv(env, serverOptions.proxy)
     : false
 
   const serverPath = getServerPath()
-  const args = buildServerStartArgs(port, token)
+  const args = buildServerStartArgs(port, host)
   if (proxyEnabled) args.push('--proxy-env')
   if (serverOptions?.verbose) args.push('--verbose')
   if (serverOptions?.showToken) args.push('--show-token')
 
-  // utilityProcess.fork is an official Electron API and does not start another
-  // Electron instance, so packaged macOS builds do not show a second Dock icon.
-  const proc = utilityProcess.fork(serverPath, args, {
-    env,
-    stdio: 'pipe',
-    serviceName: 'copilot-api-server',
-  })
+  if (bun && !bun.available) emitLog(await tMain('server.bunFallback'))
+  emitLog(
+    await tMain('server.runtime', {
+      runtime: bun?.available ? `Bun ${bun.version}` : 'Node.js (Electron)',
+    }),
+  )
+
+  // Launch the bundled server directly; bunx would install an unrelated npm build.
+  // The Node option keeps Electron's utility process and its bundled runtime.
+  const proc: ServerProcess =
+    bun?.available && bun.path ?
+      childProcess.spawn(
+        bun.path,
+        ['--no-orphans', '--no-install', serverPath, ...args],
+        {
+          env,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          windowsHide: true,
+        },
+      )
+    : utilityProcess.fork(serverPath, args, {
+        env,
+        stdio: 'pipe',
+        serviceName: 'copilot-api-server',
+      })
   serverProcess = proc
 
   // Decode streamed UTF-8 safely so chunk boundaries do not corrupt Chinese or box-drawing characters.
@@ -226,21 +365,27 @@ export async function startServer(
   proc.stderr?.once('close', stderrLogStream.flush)
 
   // Wait for the server to become ready while also detecting early process exit.
-  const startResult = await waitForServer(port, proc)
+  const startResult = await waitForServer(host, port, proc)
   if (!startResult.ok) {
-    proc.kill()
+    await waitForProcessExit(proc)
+    stdoutLogStream.flush()
+    stderrLogStream.flush()
     if (serverProcess === proc) {
       serverProcess = null
     }
     const msg =
-      startResult.exitCode !== undefined ?
+      startResult.error ?
+        await tMain('server.spawnFailed', {
+          message: startResult.error.message,
+        })
+      : startResult.exitCode !== undefined ?
         await tMain('server.startFailed', { code: startResult.exitCode })
       : await tMain('server.startTimeout', { port })
     return { running: false, error: msg }
   }
 
   // Register the runtime exit handler only after startup succeeds.
-  proc.on('exit', (code) => {
+  proc.on('exit', (code: number | null) => {
     stdoutLogStream.flush()
     stderrLogStream.flush()
     if (serverProcess !== proc) return
@@ -261,33 +406,46 @@ export async function startServer(
       },
     )
   })
+  proc.on('error', (error: Error) => emitLog(error.message))
 
-  return { running: true, port }
+  currentPort = port
+  currentHost = host
+
+  const status: ServerStatus = { running: true, port, host }
+  return status
 }
 
 // Wait for server readiness or process exit, whichever happens first.
 async function waitForServer(
+  host: string,
   port: number,
-  proc: UtilityProcess,
-): Promise<{ ok: boolean; exitCode?: number }> {
+  proc: ServerProcess,
+): Promise<{ ok: boolean; exitCode?: number; error?: Error }> {
   return new Promise((resolve) => {
     let settled = false
 
-    const finish = (result: { ok: boolean; exitCode?: number }) => {
+    const finish = (result: {
+      ok: boolean
+      exitCode?: number
+      error?: Error
+    }) => {
       if (settled) return
       settled = true
       proc.removeListener('exit', onExit)
+      proc.removeListener('error', onError)
       resolve(result)
     }
 
-    const onExit = (code: number) => {
+    const onExit = (code: number | null) => {
       finish({ ok: false, exitCode: code ?? undefined })
     }
+    const onError = (error: Error) => finish({ ok: false, error })
 
     proc.once('exit', onExit)
+    proc.once('error', onError)
 
     ;(async () => {
-      const url = `http://localhost:${port}/`
+      const url = `${formatServerUrl(resolveClientHostnameOrDefault(host), port)}/`
       for (let i = 0; i < 20; i++) {
         await new Promise<void>((r) => setTimeout(r, 500))
         if (settled) return
@@ -306,35 +464,51 @@ async function waitForServer(
   })
 }
 
-function waitForProcessExit(proc: UtilityProcess): Promise<void> {
+function waitForProcessExit(proc: ServerProcess): Promise<void> {
   return new Promise((resolve) => {
     let settled = false
+    let forceTimeout: ReturnType<typeof setTimeout> | undefined
 
     const finish = () => {
       if (settled) return
       settled = true
       clearTimeout(timeout)
+      clearTimeout(forceTimeout)
       proc.removeListener('exit', onExit)
       resolve()
     }
 
     const onExit = () => finish()
-    const timeout = setTimeout(finish, STOP_TIMEOUT_MS)
+    const timeout = setTimeout(() => {
+      // External Bun processes can ignore SIGTERM; do not leave a server behind.
+      if ('exitCode' in proc) {
+        forceTimeout = setTimeout(finish, 1000)
+        if (!proc.kill('SIGKILL')) finish()
+      } else {
+        finish()
+      }
+    }, STOP_TIMEOUT_MS)
 
     proc.once('exit', onExit)
     if (!proc.kill()) finish()
   })
 }
 
-export async function stopServer(): Promise<void> {
+async function stopServerProcess(notifyStatus: boolean): Promise<void> {
   if (!serverProcess) return
   const proc = serverProcess
+  // Ignore the runtime exit handler for a process we deliberately stop,
+  // including nonzero exit codes produced by termination on Windows.
+  serverProcess = null
   await waitForProcessExit(proc)
 
-  if (serverProcess === proc) {
-    serverProcess = null
-    statusCallback?.({ running: false })
+  if (notifyStatus && !serverProcess) {
+    statusCallback?.({ running: false, intentional: true })
   }
+}
+
+export function stopServer(): Promise<void> {
+  return serializeServerLifecycle(() => stopServerProcess(true))
 }
 
 export function isRunning(): boolean {
@@ -350,6 +524,23 @@ export function getPort(): number {
   return currentPort
 }
 
-export function getLogs(): string[] {
-  return [...logBuffer]
+export function getHost(): string {
+  return currentHost
+}
+
+export function getServerBaseUrl(): string {
+  return formatServerUrl(
+    resolveClientHostnameOrDefault(currentHost),
+    currentPort,
+  )
+}
+
+export function getLogs(): ServerLogRecord[] {
+  return serverLogs.slice()
+}
+
+export function clearLogs(): number {
+  const watermark = nextLogSequence
+  serverLogs.length = 0
+  return watermark
 }

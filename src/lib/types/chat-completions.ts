@@ -11,6 +11,8 @@ export interface ChatCompletionChunk {
   copilot_usage?: CopilotUsage | null
   system_fingerprint?: string
   usage?: {
+    cost?: number
+    cost_in_usd_ticks?: number
     prompt_tokens: number
     completion_tokens: number
     total_tokens: number
@@ -24,7 +26,7 @@ export interface ChatCompletionChunk {
       accepted_prediction_tokens: number
       rejected_prediction_tokens: number
     }
-  }
+  } | null
 }
 
 export interface Delta {
@@ -42,6 +44,7 @@ export interface Delta {
   reasoning_text?: string | null
   reasoning_content?: string | null
   reasoning_opaque?: string | null
+  reasoning?: string | null
 }
 
 export interface Choice {
@@ -62,6 +65,8 @@ export interface ChatCompletionResponse {
   copilot_usage?: CopilotUsage | null
   system_fingerprint?: string
   usage?: {
+    cost?: number
+    cost_in_usd_ticks?: number
     prompt_tokens: number
     completion_tokens: number
     total_tokens: number
@@ -84,6 +89,7 @@ interface ResponseMessage {
   reasoning_text?: string | null
   reasoning_content?: string | null
   reasoning_opaque?: string | null
+  reasoning?: string | null
   tool_calls?: Array<ToolCall>
 }
 
@@ -95,6 +101,19 @@ interface ChoiceNonStreaming {
 }
 
 // Payload types
+
+export type ChatCompletionsResponseFormat =
+  | { type: "text" }
+  | { type: "json_object" }
+  | {
+      type: "json_schema"
+      json_schema: {
+        name: string
+        description?: string
+        schema: Record<string, unknown>
+        strict?: boolean | null
+      }
+    }
 
 export interface ChatCompletionsPayload {
   [key: string]: unknown
@@ -113,7 +132,7 @@ export interface ChatCompletionsPayload {
   presence_penalty?: number | null
   logit_bias?: Record<string, number> | null
   logprobs?: boolean | null
-  response_format?: { type: "json_object" } | null
+  response_format?: ChatCompletionsResponseFormat | null
   seed?: number | null
   tools?: Array<Tool> | null
   tool_choice?:
@@ -153,6 +172,7 @@ export interface Message {
   reasoning_content?: string | null
   reasoning_text?: string | null
   reasoning_opaque?: string | null
+  reasoning?: string | null
   copilot_cache_control?: CopilotCacheControl
 }
 

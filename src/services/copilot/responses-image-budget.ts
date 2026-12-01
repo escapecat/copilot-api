@@ -4,7 +4,7 @@ import type {
   ResponsesPayload,
 } from "~/lib/types/responses"
 
-import { HTTPError } from "~/lib/error"
+import { HTTPError } from "~/lib/http/error"
 
 // Copilot Responses rejects the whole request above this count. Its model
 // catalog currently reports max_prompt_images=1 even when 50 are accepted;
