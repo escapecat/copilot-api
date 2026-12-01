@@ -110,6 +110,8 @@ jobs:
             const fs = require('fs');
             const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
             pkg.version = process.argv[1];
+            if (!Array.isArray(pkg.files)) throw new Error('Review changed upstream package allowlist before release');
+            pkg.files = [...new Set([...pkg.files, 'npm-shrinkwrap.json'])];
             fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
           " "$target_version"
 
