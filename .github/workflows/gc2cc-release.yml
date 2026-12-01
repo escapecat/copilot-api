@@ -28,6 +28,10 @@ jobs:
       - working-directory: desktop
         run: bun install --frozen-lockfile
       - run: bun run lint:all
+      - run: bun run typecheck
+      - working-directory: desktop
+        run: bun run typecheck
+      - run: bun run build
       - name: Lock and install the dependency graph that npm consumers will receive
         run: |
           lock_dir=$(mktemp -d "$RUNNER_TEMP/consumer-lock.XXXXXX")
@@ -35,11 +39,7 @@ jobs:
           (cd "$lock_dir" && npm install --package-lock-only --ignore-scripts --include=optional --no-audit --no-fund && npm shrinkwrap --ignore-scripts)
           cp "$lock_dir/npm-shrinkwrap.json" npm-shrinkwrap.json
           npm ci --ignore-scripts --include=optional --no-audit --no-fund
-      - run: bun run typecheck
-      - working-directory: desktop
-        run: bun run typecheck
       - run: bun test --isolate tests desktop/tests plugin > "$RUNNER_TEMP/release-validation.log" 2>&1
-      - run: bun run build
       - name: Publish versioned npm tarball and digest without replacing existing assets
         env:
           GH_TOKEN: ${{ github.token }}
