@@ -25,13 +25,20 @@ jobs:
         with:
           bun-version: '1.4.4'
       - run: bun install --frozen-lockfile
+      - name: Lock and install the dependency graph that npm consumers will receive
+        run: |
+          lock_dir=$(mktemp -d "$RUNNER_TEMP/consumer-lock.XXXXXX")
+          cp package.json "$lock_dir/package.json"
+          (cd "$lock_dir" && npm install --package-lock-only --ignore-scripts --include=optional && npm shrinkwrap --ignore-scripts)
+          cp "$lock_dir/npm-shrinkwrap.json" npm-shrinkwrap.json
+          npm ci --ignore-scripts --include=optional
       - working-directory: desktop
         run: bun install --frozen-lockfile
       - run: bun run lint:all
       - run: bun run typecheck
       - working-directory: desktop
         run: bun run typecheck
-      - run: bun test --isolate tests desktop/tests plugin > release-validation.log 2>&1
+      - run: bun test --isolate tests desktop/tests plugin > "$RUNNER_TEMP/release-validation.log" 2>&1
       - run: bun run build
       - name: Publish versioned npm tarball and digest without replacing existing assets
         env:
@@ -46,6 +53,18 @@ jobs:
             exit 0
           fi
           package=$(npm pack --ignore-scripts --json | node -e "let s='';process.stdin.on('data',x=>s+=x).on('end',()=>console.log(JSON.parse(s)[0].filename))")
+          tar -xOf "$package" package/npm-shrinkwrap.json | node -e '
+            let input = "";
+            process.stdin.on("data", chunk => input += chunk).on("end", () => {
+              const lock = JSON.parse(input);
+              const pkg = require("./package.json");
+              if (lock.name !== pkg.name || lock.version !== pkg.version || lock.lockfileVersion < 2) throw new Error("Packed npm shrinkwrap identity mismatch");
+              for (const name of Object.keys(pkg.dependencies || {})) {
+                const entry = lock.packages?.[`node_modules/${name}`];
+                if (!entry?.version || !entry?.resolved || !entry?.integrity) throw new Error(`Unpinned packed runtime dependency: ${name}`);
+              }
+              console.log("Packed runtime dependency graph is locked");
+            });'
           sha256sum "$package" > "$package.sha256"
           gh release create "$tag" "$package" "$package.sha256" \
             --target "$GITHUB_SHA" --title "gc2cc proxy $version" \
@@ -54,5 +73,5 @@ jobs:
         if: always()
         with:
           name: owned-release-validation
-          path: release-validation.log
+          path: ${{ runner.temp }}/release-validation.log
           if-no-files-found: ignore

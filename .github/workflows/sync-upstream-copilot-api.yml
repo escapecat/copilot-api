@@ -116,7 +116,7 @@ jobs:
           sed -i "s/Upstream baseline [0-9]\+\.[0-9]\+\.[0-9]\+/Upstream baseline ${upstream_ver}/g" .github/workflows/gc2cc-release.yml
           sed -i "s/v[0-9]\+\.[0-9]\+\.[0-9]\+/${upstream_tag}/g" docs/gc2cc-image-budget.md
 
-          if ! (test -f src/services/copilot/responses-image-budget.ts && bun install --frozen-lockfile && (cd desktop && bun install --frozen-lockfile) && bun run lint:all && bun run typecheck && (cd desktop && bun run typecheck) && bun test --isolate tests desktop/tests plugin > sync-validation.log 2>&1 && bun run build); then
+          if ! (test -f src/services/copilot/responses-image-budget.ts && bun install --frozen-lockfile && (cd desktop && bun install --frozen-lockfile) && bun run lint:all && bun run typecheck && (cd desktop && bun run typecheck) && bun test --isolate tests desktop/tests plugin > "$RUNNER_TEMP/sync-validation.log" 2>&1 && bun run build); then
             open_conflict_issue "Automated lint/typecheck/tests/build failed after merging ${upstream_tag}."
             exit 1
           fi
@@ -147,5 +147,5 @@ jobs:
         if: always()
         with:
           name: upstream-sync-validation
-          path: sync-validation.log
+          path: ${{ runner.temp }}/sync-validation.log
           if-no-files-found: ignore

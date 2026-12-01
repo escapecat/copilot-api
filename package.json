@@ -29,7 +29,8 @@
   },
   "files": [
     "dist",
-    "pages"
+    "pages",
+    "npm-shrinkwrap.json"
   ],
   "scripts": {
     "build": "tsdown && bun run build:web",
