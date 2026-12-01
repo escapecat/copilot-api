@@ -19,6 +19,18 @@ global consumption demonstrated dependency drift despite the publisher's npm-ci
 test. It does not provide the `.3` delivery guarantee. Previously published `.1`
 and `.2` assets are never replaced.
 
+Publication has separate validation/build and publish jobs. Before any release
+write, the exact tested tgz, digest and source/version/original-run manifest are
+saved in an immutable Actions artifact retained for seven days (64MiB bound).
+Same-version reconciliation may retry only the sole failed publish job of an
+original successful build, once after recording a durable recovery intent.
+Existing assets are downloaded and checked against the original bytes; only
+missing assets may be uploaded. Unknown/mismatched assets or missing/expired
+receipts require an owner, never a rebuild or overwrite of the same version.
+Complete legacy `.3` publication is read-only recognized by its successful
+source run and matching downloaded assets; incomplete legacy publication has
+no recoverable tested bundle and is held for investigation.
+
 ## Incident and contract
 
 On 2026-09-10 the Mori-UX native session retained 50 user images. One new
