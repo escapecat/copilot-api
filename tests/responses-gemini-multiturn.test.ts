@@ -216,7 +216,7 @@ describe("Gemini Responses to Chat Completions multi-turn normalization", () => 
     })
     expect(openAI.messages[assistantIndex + 2]).toMatchObject({
       role: "user",
-      content: "Follow up after cancel",
+      content: [{ type: "text", text: "Follow up after cancel" }],
     })
   })
 })

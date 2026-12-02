@@ -241,6 +241,9 @@ function convertOrphanToolToUser(message: Message): Message | null {
 export function normalizeOpenAIToolCallPairing(
   messages: Array<Message>,
 ): Array<Message> {
+  if (!messages.some((message) => message.role === "assistant")) {
+    return messages
+  }
   const normalized: Array<Message> = []
   let index = 0
 
