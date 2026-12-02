@@ -265,4 +265,75 @@ describe("Copilot Chat Completions request byte budget", () => {
       5 * 1024 * 1024,
     )
   })
+
+  test("enforces maxPromptImages by omitting oldest historical images first", () => {
+    const payload: ChatCompletionsPayload = {
+      model: "gemini-4-neon",
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "image_url", image_url: { url: "https://a.b/1" } },
+            { type: "image_url", image_url: { url: "https://a.b/2" } },
+          ],
+        },
+        { role: "assistant", content: "seen" },
+        {
+          role: "user",
+          content: [
+            { type: "image_url", image_url: { url: "https://a.b/3" } },
+            { type: "image_url", image_url: { url: "https://a.b/4" } },
+          ],
+        },
+      ],
+    }
+
+    const result = budgetCopilotChatCompletionsPayload(payload, {
+      maxRequestBytes: 5_000_000,
+      maxPromptImages: 3,
+    })
+    expect(result.omitted).toBe(1)
+    expect(result.payload.messages[0]?.content).toEqual([
+      { type: "text", text: expect.stringContaining("Historical image omitted") },
+      { type: "image_url", image_url: { url: "https://a.b/2" } },
+    ])
+    expect(result.payload.messages[2]?.content).toEqual(
+      payload.messages[2]?.content,
+    )
+  })
+
+  test("fails fast with HTTP 400 when current turn alone exceeds maxPromptImages", async () => {
+    const payload: ChatCompletionsPayload = {
+      model: "gemini-4-neon",
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "image_url", image_url: { url: "https://a.b/1" } },
+            { type: "image_url", image_url: { url: "https://a.b/2" } },
+            { type: "image_url", image_url: { url: "https://a.b/3" } },
+          ],
+        },
+      ],
+    }
+
+    let caught: unknown
+    try {
+      budgetCopilotChatCompletionsPayload(payload, {
+        maxRequestBytes: 5_000_000,
+        maxPromptImages: 2,
+      })
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(HTTPError)
+    const httpError = caught as HTTPError
+    expect(httpError.response.status).toBe(400)
+    expect(await httpError.response.json()).toMatchObject({
+      error: {
+        code: "current_turn_image_limit_exceeded",
+        type: "invalid_request_error",
+      },
+    })
+  })
 })

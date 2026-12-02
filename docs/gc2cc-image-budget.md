@@ -87,3 +87,19 @@ Starting with `2.10.1-gc2cc.4`:
   fast instead of entering retry backoff.
 - Single-image `max_prompt_image_size` sanitization runs before the
   `/v1/responses` messages fallback as well as native `/responses`.
+
+Starting with `2.10.1-gc2cc.5`:
+
+- `normalizeInputImageDetails` also runs before `/v1/responses` messages
+  fallback so unsupported image `detail` values (such as `original`) are
+  normalized for Gemini and other non-GPT models.
+- `createChatCompletions` enforces the 50-image historical budget alongside
+  the 5,000,000-byte budget (failing fast with HTTP 400
+  `current_turn_image_limit_exceeded` when the active turn alone exceeds 50
+  images).
+- Messages-translated Responses output items carry `phase: "commentary"` when
+  followed by tool calls and `phase: "final_answer"` otherwise.
+- SSE streams that have already written a terminal completion event
+  (`response.completed`, `response.incomplete`, or `message_stop`) record
+  `request_outcome: "completed"` even when the client closes the connection
+  before EOF.

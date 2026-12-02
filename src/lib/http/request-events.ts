@@ -73,6 +73,8 @@ export function requestEventsMiddleware(
       if (finished) return
       if (outcome === "completed" && timing.protocolFailed) {
         outcome = "error"
+      } else if (outcome === "cancelled" && timing.protocolCompleted) {
+        outcome = timing.protocolFailed ? "error" : "completed"
       }
       finished = true
       timing.durationMs = performance.now() - started

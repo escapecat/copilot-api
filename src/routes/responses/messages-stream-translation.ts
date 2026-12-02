@@ -49,6 +49,7 @@ interface StreamReasoningState
 interface StreamMessageState extends StreamOutputState<ResponseOutputMessage> {
   text: string
   type: "message"
+  pendingPhaseClose?: boolean
 }
 
 interface StreamFunctionToolState
@@ -361,7 +362,9 @@ function* translateEvent(
       break
     }
     case "content_block_stop": {
-      for (const translated of closeContentBlock(state, event.index)) {
+      for (const translated of closeContentBlock(state, event.index, {
+        deferMessagePhase: true,
+      })) {
         yield translated
       }
       break
@@ -369,6 +372,12 @@ function* translateEvent(
     case "message_delta": {
       if (event.delta.stop_reason !== undefined) {
         state.stopReason = event.delta.stop_reason
+        for (const translated of closePendingMessageBlocks(
+          state,
+          state.stopReason === "tool_use" ? "commentary" : "final_answer",
+        )) {
+          yield translated
+        }
       }
       if (event.usage) state.usage = mergeUsage(state.usage, event.usage)
       state.copilotUsage = event.copilot_usage ?? state.copilotUsage
@@ -477,6 +486,9 @@ function* startContentBlock(
   }
 
   if (block.type === "tool_use") {
+    for (const translated of closePendingMessageBlocks(state, "commentary")) {
+      yield translated
+    }
     const descriptor = resolveToolDescriptor(state.context.registry, block.name)
     const common = {
       call_id: block.id,
@@ -653,28 +665,41 @@ function* appendReasoningText(
 function* closeContentBlock(
   state: TranslationState,
   index: number,
+  options?: {
+    deferMessagePhase?: boolean
+    messagePhase?: "commentary" | "final_answer"
+  },
 ): Generator<ResponseStreamEvent> {
   const block = state.blocks.get(index)
   if (!block || block.done) return
 
   if (block.type === "message") {
-    yield createEvent(state, {
-      type: "response.output_text.done",
-      item_id: block.item.id,
-      output_index: block.outputIndex,
-      content_index: 0,
-      text: block.text,
-    })
-    const part = block.item.content?.[0]
-    if (part) {
+    if (!block.pendingPhaseClose) {
       yield createEvent(state, {
-        type: "response.content_part.done",
+        type: "response.output_text.done",
         item_id: block.item.id,
         output_index: block.outputIndex,
         content_index: 0,
-        part: structuredClone(part),
+        text: block.text,
       })
+      const part = block.item.content?.[0]
+      if (part) {
+        yield createEvent(state, {
+          type: "response.content_part.done",
+          item_id: block.item.id,
+          output_index: block.outputIndex,
+          content_index: 0,
+          part: structuredClone(part),
+        })
+      }
     }
+    if (options?.deferMessagePhase) {
+      block.pendingPhaseClose = true
+      return
+    }
+    block.item.phase =
+      options?.messagePhase
+      ?? (state.stopReason === "tool_use" ? "commentary" : "final_answer")
   } else if (block.type === "reasoning") {
     if (block.text) {
       const part = { type: "summary_text", text: block.text }
@@ -723,6 +748,24 @@ function* closeContentBlock(
     item: structuredClone(block.item),
   })
   state.blocks.delete(index)
+}
+
+function* closePendingMessageBlocks(
+  state: TranslationState,
+  phase: "commentary" | "final_answer",
+): Generator<ResponseStreamEvent> {
+  for (const index of [...state.blocks.keys()].sort(
+    (left, right) => left - right,
+  )) {
+    const block = state.blocks.get(index)
+    if (block?.type === "message" && block.pendingPhaseClose) {
+      for (const translated of closeContentBlock(state, index, {
+        messagePhase: phase,
+      })) {
+        yield translated
+      }
+    }
+  }
 }
 
 function* closeAllBlocks(

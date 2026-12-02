@@ -37,11 +37,14 @@ export const createChatCompletions = async (
 ) => {
   if (!state.copilotToken) throw new Error("Copilot token not found")
 
-  const budgeted = budgetCopilotChatCompletionsPayload(payload)
+  const budgeted = budgetCopilotChatCompletionsPayload(payload, {
+    maxRequestBytes: COPILOT_CHAT_COMPLETIONS_MAX_REQUEST_BYTES,
+    maxPromptImages: 50,
+  })
   payload = budgeted.payload
   if (budgeted.omitted > 0) {
     consola.warn(
-      `Omitted ${budgeted.omitted} oldest historical image(s) from this Copilot Chat Completions request to fit the ${COPILOT_CHAT_COMPLETIONS_MAX_REQUEST_BYTES}-byte limit; original history is unchanged`,
+      `Omitted ${budgeted.omitted} oldest historical image(s) from this Copilot Chat Completions request to fit the ${COPILOT_CHAT_COMPLETIONS_MAX_REQUEST_BYTES}-byte / 50-image limit; original history is unchanged`,
     )
   }
 

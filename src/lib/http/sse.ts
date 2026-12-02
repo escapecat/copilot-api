@@ -5,6 +5,11 @@ import { requestContext } from "./request-context"
 const isProtocolFailure = (eventType: string | undefined): boolean =>
   eventType === "error" || eventType === "response.failed"
 
+const isProtocolCompletion = (eventType: string | undefined): boolean =>
+  eventType === "response.completed"
+  || eventType === "response.incomplete"
+  || eventType === "message_stop"
+
 export async function writeSSEIfConnected(
   stream: SSEStreamingApi,
   message: SSEMessage,
@@ -12,14 +17,20 @@ export async function writeSSEIfConnected(
 ): Promise<boolean> {
   if (stream.aborted) return false
 
+  const timing = requestContext.getStore()?.requestTiming
   // Failure can be signalled by either the SSE event line or the JSON type.
   if (isProtocolFailure(eventType) || isProtocolFailure(message.event)) {
-    const timing = requestContext.getStore()?.requestTiming
     if (timing) timing.protocolFailed = true
   }
 
   try {
     await stream.writeSSE(message)
+    if (
+      timing
+      && (isProtocolCompletion(eventType) || isProtocolCompletion(message.event))
+    ) {
+      timing.protocolCompleted = true
+    }
     return true
   } catch (error) {
     if (stream.aborted) return false
