@@ -3,7 +3,9 @@ import { Hono } from "hono"
 
 import {
   forwardError,
+  forwardResponsesError,
   HTTPError,
+  normalizeResponsesPayloadTooLargeResponse,
   UpstreamHeadersTimeoutError,
   UpstreamStreamInactivityTimeoutError,
 } from "~/lib/http/error"
@@ -156,5 +158,104 @@ describe("upstream error forwarding", () => {
     expect(await response.json()).toEqual({
       error: { message: "Unexpected failure", type: "error" },
     })
+  })
+
+  test("forwardResponsesError converts plain-text upstream HTTP 413 to HTTP 400 context_length_exceeded", async () => {
+    const app = new Hono()
+    app.get("/", (c) =>
+      forwardResponsesError(
+        c,
+        new HTTPError(
+          "Failed to create chat completions",
+          new Response("Request Entity Too Large\n", {
+            status: 413,
+            headers: { "x-request-id": "req-413" },
+          }),
+        ),
+      ),
+    )
+
+    const response = await app.request("/")
+    expect(response.status).toBe(400)
+    expect(response.headers.get("x-request-id")).toBe("req-413")
+    expect(await response.json()).toEqual({
+      error: {
+        code: "context_length_exceeded",
+        type: "invalid_request_error",
+        message:
+          "Upstream rejected the request as too large (HTTP 413: Request Entity Too Large). Reduce conversation or image size, compact history, or start a new thread.",
+      },
+    })
+  })
+
+  test("forwardResponsesError converts wrapped JSON HTTP 413 and leaves non-413 errors unchanged", async () => {
+    const app = new Hono()
+    app.get("/413", (c) =>
+      forwardResponsesError(
+        c,
+        new TypeError("fetch failed", {
+          cause: new HTTPError(
+            "Failed",
+            Response.json(
+              { error: { message: "Payload limit exceeded" } },
+              { status: 413 },
+            ),
+          ),
+        }),
+      ),
+    )
+    app.get("/429", (c) =>
+      forwardResponsesError(
+        c,
+        new HTTPError(
+          "Rate limited",
+          Response.json(
+            { error: { type: "rate_limit_error", message: "Slow down" } },
+            { status: 429 },
+          ),
+        ),
+      ),
+    )
+
+    const res413 = await app.request("/413")
+    expect(res413.status).toBe(400)
+    const body413 = (await res413.json()) as {
+      error: { code: string; message: string }
+    }
+    expect(body413.error.code).toBe("context_length_exceeded")
+    expect(body413.error.message).toContain("Payload limit exceeded")
+
+    const res429 = await app.request("/429")
+    expect(res429.status).toBe(429)
+  })
+
+  test("normalizeResponsesPayloadTooLargeResponse converts returned 413 responses and passes through others", async () => {
+    const app = new Hono()
+    app.get("/413", (c) =>
+      normalizeResponsesPayloadTooLargeResponse(
+        c,
+        new Response("Request Entity Too Large", {
+          status: 413,
+          headers: { "x-oai-request-id": "oai-413" },
+        }),
+      ),
+    )
+    app.get("/200", (c) =>
+      normalizeResponsesPayloadTooLargeResponse(
+        c,
+        Response.json({ ok: true }, { status: 200 }),
+      ),
+    )
+
+    const res413 = await app.request("/413")
+    expect(res413.status).toBe(400)
+    expect(res413.headers.get("x-oai-request-id")).toBe("oai-413")
+    expect(await res413.json()).toMatchObject({
+      error: { code: "context_length_exceeded" },
+    })
+
+    const res200 = await app.request("/200")
+    expect(res200.status).toBe(200)
+    expect(await res200.json()).toEqual({ ok: true })
   })
 })

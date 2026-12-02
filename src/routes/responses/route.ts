@@ -1,6 +1,9 @@
 import { Hono } from "hono"
 
-import { forwardError } from "~/lib/http/error"
+import {
+  forwardResponsesError,
+  normalizeResponsesPayloadTooLargeResponse,
+} from "~/lib/http/error"
 import { zstdDecompressionMiddleware } from "~/lib/http/zstd-request"
 
 import { handleResponses } from "./handler"
@@ -11,8 +14,11 @@ responsesRoutes.use(zstdDecompressionMiddleware)
 
 responsesRoutes.post("/", async (c) => {
   try {
-    return await handleResponses(c)
+    return await normalizeResponsesPayloadTooLargeResponse(
+      c,
+      await handleResponses(c),
+    )
   } catch (error) {
-    return await forwardError(c, error)
+    return await forwardResponsesError(c, error)
   }
 })

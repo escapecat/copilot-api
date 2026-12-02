@@ -1,6 +1,9 @@
 import { Hono } from "hono"
 
-import { forwardError } from "~/lib/http/error"
+import {
+  forwardResponsesError,
+  normalizeResponsesPayloadTooLargeResponse,
+} from "~/lib/http/error"
 import { setPluginRequestModel } from "~/lib/http/request-events"
 import type { ResponsesPayload } from "~/lib/types/responses"
 import { zstdDecompressionMiddleware } from "~/lib/http/zstd-request"
@@ -16,8 +19,11 @@ providerResponsesRoutes.post("/", async (c) => {
     const provider = c.req.param("provider") ?? ""
     const payload = await c.req.json<ResponsesPayload>()
     setPluginRequestModel(payload.model)
-    return await handleProviderResponsesForProvider(c, { payload, provider })
+    return await normalizeResponsesPayloadTooLargeResponse(
+      c,
+      await handleProviderResponsesForProvider(c, { payload, provider }),
+    )
   } catch (error) {
-    return await forwardError(c, error)
+    return await forwardResponsesError(c, error)
   }
 })
