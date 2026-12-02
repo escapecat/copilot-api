@@ -55,9 +55,9 @@ jobs:
         run: |
           lock_dir=$(mktemp -d "$RUNNER_TEMP/consumer-lock.XXXXXX")
           cp package.json "$lock_dir/package.json"
-          (cd "$lock_dir" && npm install --package-lock-only --ignore-scripts --include=optional --no-audit --no-fund && npm shrinkwrap --ignore-scripts)
+          (cd "$lock_dir" && npm install --package-lock-only --ignore-scripts --include=optional --no-audit --no-fund --legacy-peer-deps && npm shrinkwrap --ignore-scripts)
           cp "$lock_dir/npm-shrinkwrap.json" npm-shrinkwrap.json
-          npm ci --ignore-scripts --include=optional --no-audit --no-fund
+          npm ci --ignore-scripts --include=optional --no-audit --no-fund --legacy-peer-deps
       - run: bun test --isolate tests desktop/tests plugin > "$RUNNER_TEMP/release-validation.log" 2>&1
       - name: Retain only the locked portable runtime dependencies
         run: npm ci --omit=dev --ignore-scripts --include=optional --no-audit --no-fund

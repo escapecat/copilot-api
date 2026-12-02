@@ -95,6 +95,64 @@ export async function forwardError(
   )
 }
 
+const buildPayloadTooLargeResponsesBody = (upstreamDetail: string) => {
+  const detail = upstreamDetail.trim()
+  const suffix = detail ? `: ${detail}` : ""
+  return {
+    error: {
+      code: "context_length_exceeded",
+      type: "invalid_request_error",
+      message: `Upstream rejected the request as too large (HTTP 413${suffix}). Reduce conversation or image size, compact history, or start a new thread.`,
+    },
+  }
+}
+
+const extractErrorDetail = (text: string): string => {
+  try {
+    const parsed = JSON.parse(text) as { error?: { message?: unknown } } | null
+    if (typeof parsed?.error?.message === "string") {
+      return parsed.error.message
+    }
+  } catch {
+    // Upstream may return plain text (e.g. "Request Entity Too Large").
+  }
+  return text
+}
+
+export async function normalizeResponsesPayloadTooLargeResponse(
+  c: Context,
+  response: Response,
+): Promise<Response> {
+  if (response.status !== 413) {
+    return response
+  }
+  for (const [name, value] of response.headers) {
+    const lowerName = name.toLowerCase()
+    if (lowerName === "x-request-id" || lowerName === "x-oai-request-id") {
+      c.header(name, value)
+    }
+  }
+  const detail = extractErrorDetail(await response.text())
+  consola.warn(
+    "Normalized Responses HTTP 413 to HTTP 400 context_length_exceeded:",
+    detail,
+  )
+  return c.json(buildPayloadTooLargeResponsesBody(detail), 400)
+}
+
+export async function forwardResponsesError(
+  c: Context,
+  error: unknown,
+): Promise<Response> {
+  if (error instanceof TypeError && error.cause instanceof HTTPError) {
+    error = error.cause
+  }
+  if (error instanceof HTTPError && error.response.status === 413) {
+    return await normalizeResponsesPayloadTooLargeResponse(c, error.response)
+  }
+  return await forwardError(c, error)
+}
+
 const isAbortError = (error: unknown): boolean =>
   error instanceof Error && error.name === "AbortError"
 

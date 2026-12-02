@@ -20,6 +20,10 @@ import { HTTPError } from "~/lib/http/error"
 import { setPluginRequestActualModel } from "~/lib/http/request-context"
 import { state } from "~/lib/state"
 import { fetchUpstreamWithLifecycle } from "~/services/upstream-http"
+import {
+  budgetCopilotChatCompletionsPayload,
+  COPILOT_CHAT_COMPLETIONS_MAX_REQUEST_BYTES,
+} from "./chat-completions-budget"
 
 export const createChatCompletions = async (
   payload: ChatCompletionsPayload,
@@ -32,6 +36,14 @@ export const createChatCompletions = async (
   },
 ) => {
   if (!state.copilotToken) throw new Error("Copilot token not found")
+
+  const budgeted = budgetCopilotChatCompletionsPayload(payload)
+  payload = budgeted.payload
+  if (budgeted.omitted > 0) {
+    consola.warn(
+      `Omitted ${budgeted.omitted} oldest historical image(s) from this Copilot Chat Completions request to fit the ${COPILOT_CHAT_COMPLETIONS_MAX_REQUEST_BYTES}-byte limit; original history is unchanged`,
+    )
+  }
 
   const enableVision = payload.messages.some(
     (x) =>
@@ -73,7 +85,7 @@ export const createChatCompletions = async (
     {
       method: "POST",
       headers,
-      body: JSON.stringify(payload),
+      body: budgeted.body,
     },
     {
       clientSignal: options.clientSignal,

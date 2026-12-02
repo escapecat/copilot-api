@@ -60,3 +60,30 @@ explicitly reattached; the model is told not to infer omitted image contents.
 Tests protect 0/49/50/51 boundaries, text-only follow-up, current-turn overflow,
 tool pairing, file IDs, non-mutation, deterministic replay, and the actual HTTP
 request body. A new versioned package is required for each deployed change.
+
+## Copilot Chat Completions request-size budget and Responses 413 handling
+
+Models exposed only on Copilot `/chat/completions` (such as `gemini-4-neon`
+when invoked from Codex via `/v1/responses` messages fallback) hit GitHub
+Copilot ingress's 5 MiB (5,242,880-byte) HTTP request body limit with
+`HTTP 413 Request Entity Too Large` when multi-step tool outputs accumulate
+several full-resolution PNG screenshots or video frames. Because Codex CLI
+treats any HTTP 413 response as retryable (even with
+`code: "context_length_exceeded"`), combined with `stream_max_retries = 30`,
+an unhandled 413 stalls the conversation in multi-hour exponential backoff.
+
+Starting with `2.10.1-gc2cc.4`:
+
+- `createChatCompletions` applies a copy-on-write 5,000,000-byte request
+  budget before forwarding to Copilot `/chat/completions`. When oversized, it
+  replaces only the oldest already-seen historical `image_url` parts (preceding
+  the active unseen post-assistant tool batch or latest user message) with
+  explicit omission markers, keeping all fresh evidence and caller-owned
+  history intact. If the active turn still exceeds the budget, it fails fast
+  locally with HTTP 400 (`current_turn_payload_too_large` or
+  `context_length_exceeded`) without opening an upstream request.
+- `/v1/responses` routes normalize any remaining upstream HTTP 413 (thrown or
+  returned) to HTTP 400 with `code: "context_length_exceeded"` so Codex fails
+  fast instead of entering retry backoff.
+- Single-image `max_prompt_image_size` sanitization runs before the
+  `/v1/responses` messages fallback as well as native `/responses`.
