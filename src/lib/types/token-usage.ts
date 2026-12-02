@@ -5,6 +5,7 @@ export interface RequestTiming {
   firstTokenMs: number | null
   durationMs: number | null
   outcome: RequestOutcome
+  protocolCompleted?: boolean
   protocolFailed?: boolean
   hasUsage: boolean
   recordFirstToken: () => void

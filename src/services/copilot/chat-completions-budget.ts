@@ -15,6 +15,17 @@ export const COPILOT_CHAT_COMPLETIONS_MAX_REQUEST_BYTES = 5_000_000
 
 const formatMiB = (bytes: number): string => (bytes / (1024 * 1024)).toFixed(2)
 
+const countImageParts = (payload: ChatCompletionsPayload): number => {
+  let count = 0
+  for (const message of payload.messages) {
+    if (!Array.isArray(message.content)) continue
+    for (const part of message.content) {
+      if (part.type === "image_url") count += 1
+    }
+  }
+  return count
+}
+
 const hasImagePart = (payload: ChatCompletionsPayload): boolean =>
   payload.messages.some(
     (message) =>
@@ -43,19 +54,37 @@ const getProtectedStartIndex = (
   return Math.max(lastAssistantIndex + 1, lastUserIndex)
 }
 
-/** Copy-on-write byte-budget projection for Copilot /chat/completions. */
+/** Copy-on-write byte and image-count budget projection for Copilot /chat/completions. */
 export const budgetCopilotChatCompletionsPayload = (
   payload: ChatCompletionsPayload,
-  maxRequestBytes = COPILOT_CHAT_COMPLETIONS_MAX_REQUEST_BYTES,
+  options:
+    | number
+    | {
+        maxRequestBytes?: number
+        maxPromptImages?: number
+      } = COPILOT_CHAT_COMPLETIONS_MAX_REQUEST_BYTES,
 ): {
   payload: ChatCompletionsPayload
   body: string
   omitted: number
   bodyBytes: number
 } => {
+  const normalized =
+    typeof options === "number" ? { maxRequestBytes: options } : options
+  const maxRequestBytes =
+    normalized.maxRequestBytes ?? COPILOT_CHAT_COMPLETIONS_MAX_REQUEST_BYTES
+  const rawMaxImages = normalized.maxPromptImages
+  const maxPromptImages =
+    typeof rawMaxImages === "number" && rawMaxImages > 0 ?
+      rawMaxImages
+    : undefined
+
   const initialBody = JSON.stringify(payload)
   const initialBytes = Buffer.byteLength(initialBody, "utf8")
-  if (initialBytes <= maxRequestBytes) {
+  const initialImages = countImageParts(payload)
+  const withinImageLimit =
+    maxPromptImages === undefined || initialImages <= maxPromptImages
+  if (initialBytes <= maxRequestBytes && withinImageLimit) {
     return {
       payload,
       body: initialBody,
@@ -66,12 +95,15 @@ export const budgetCopilotChatCompletionsPayload = (
 
   const protectedStart = getProtectedStartIndex(payload.messages)
   let estimatedBytes = initialBytes
+  let remainingImages = initialImages
   let omitted = 0
 
   const projectedMessages = payload.messages.map((message, messageIndex) => {
     if (
       messageIndex >= protectedStart
-      || estimatedBytes <= maxRequestBytes
+      || (estimatedBytes <= maxRequestBytes
+        && (maxPromptImages === undefined
+          || remainingImages <= maxPromptImages))
       || !Array.isArray(message.content)
     ) {
       return message
@@ -79,7 +111,12 @@ export const budgetCopilotChatCompletionsPayload = (
 
     let messageChanged = false
     const nextContent: Array<ContentPart> = message.content.map((part) => {
-      if (part.type !== "image_url" || estimatedBytes <= maxRequestBytes) {
+      const overImageLimit =
+        maxPromptImages !== undefined && remainingImages > maxPromptImages
+      if (
+        part.type !== "image_url"
+        || (estimatedBytes <= maxRequestBytes && !overImageLimit)
+      ) {
         return part
       }
 
@@ -91,11 +128,12 @@ export const budgetCopilotChatCompletionsPayload = (
       const savedBytes =
         Buffer.byteLength(JSON.stringify(part), "utf8")
         - Buffer.byteLength(JSON.stringify(replacement), "utf8")
-      if (savedBytes <= 0) {
+      if (savedBytes <= 0 && !overImageLimit) {
         return part
       }
 
-      estimatedBytes -= savedBytes
+      estimatedBytes -= Math.max(0, savedBytes)
+      remainingImages -= 1
       omitted += 1
       messageChanged = true
       return replacement
@@ -109,6 +147,25 @@ export const budgetCopilotChatCompletionsPayload = (
   const projectedBody =
     omitted > 0 ? JSON.stringify(projectedPayload) : initialBody
   const finalBytes = Buffer.byteLength(projectedBody, "utf8")
+
+  if (maxPromptImages !== undefined && remainingImages > maxPromptImages) {
+    const omittedSuffix =
+      omitted > 0 ? ` even after omitting ${omitted} historical image(s)` : ""
+    const message = `The current turn contains more than ${maxPromptImages} images (${remainingImages})${omittedSuffix}. No current-turn images were discarded. Reduce the current image input or explicitly start a clean handoff.`
+    throw new HTTPError(
+      message,
+      Response.json(
+        {
+          error: {
+            code: "current_turn_image_limit_exceeded",
+            type: "invalid_request_error",
+            message,
+          },
+        },
+        { status: 400 },
+      ),
+    )
+  }
 
   if (finalBytes <= maxRequestBytes) {
     return {

@@ -2642,4 +2642,129 @@ describe("Responses Lite to Messages translation", () => {
       expect(failed.response.status).toBe("failed")
     }
   })
+
+  test("tags streamed text before tool_use as commentary and end_turn text as final_answer", async () => {
+    const translation = translate({ input: "Inspect files", stream: true })
+    const commentarySource = [
+      {
+        type: "message_start",
+        message: {
+          content: [],
+          id: "msg_phase_commentary",
+          model: "gemini-4-neon",
+          role: "assistant",
+          stop_reason: null,
+          stop_sequence: null,
+          type: "message",
+          usage: { input_tokens: 10, output_tokens: 0 },
+        },
+      },
+      {
+        type: "content_block_start",
+        index: 0,
+        content_block: { type: "text", text: "" },
+      },
+      {
+        type: "content_block_delta",
+        index: 0,
+        delta: { type: "text_delta", text: "Checking now." },
+      },
+      { type: "content_block_stop", index: 0 },
+      {
+        type: "content_block_start",
+        index: 1,
+        content_block: {
+          id: "call_1",
+          input: {},
+          name: "read_file",
+          type: "tool_use",
+        },
+      },
+      { type: "content_block_stop", index: 1 },
+      {
+        type: "message_delta",
+        delta: { stop_reason: "tool_use", stop_sequence: null },
+        usage: { output_tokens: 5 },
+      },
+      { type: "message_stop" },
+    ]
+    async function* streamFrom(items: Array<unknown>) {
+      await Promise.resolve()
+      for (const item of items) {
+        yield { data: JSON.stringify(item) }
+      }
+    }
+
+    const commentaryEvents: Array<ResponseStreamEvent> = []
+    for await (const event of translateMessagesStream(
+      streamFrom(commentarySource),
+      translation,
+    )) {
+      commentaryEvents.push(event)
+    }
+    const commentaryDone = commentaryEvents.find(
+      (event) =>
+        event.type === "response.output_item.done"
+        && event.item.type === "message",
+    )
+    expect(commentaryDone?.type).toBe("response.output_item.done")
+    if (
+      commentaryDone?.type === "response.output_item.done"
+      && commentaryDone.item.type === "message"
+    ) {
+      expect(commentaryDone.item.phase).toBe("commentary")
+    }
+
+    const finalSource = [
+      {
+        type: "message_start",
+        message: {
+          content: [],
+          id: "msg_phase_final",
+          model: "gemini-4-neon",
+          role: "assistant",
+          stop_reason: null,
+          stop_sequence: null,
+          type: "message",
+          usage: { input_tokens: 10, output_tokens: 0 },
+        },
+      },
+      {
+        type: "content_block_start",
+        index: 0,
+        content_block: { type: "text", text: "" },
+      },
+      {
+        type: "content_block_delta",
+        index: 0,
+        delta: { type: "text_delta", text: "All done." },
+      },
+      { type: "content_block_stop", index: 0 },
+      {
+        type: "message_delta",
+        delta: { stop_reason: "end_turn", stop_sequence: null },
+        usage: { output_tokens: 4 },
+      },
+      { type: "message_stop" },
+    ]
+    const finalEvents: Array<ResponseStreamEvent> = []
+    for await (const event of translateMessagesStream(
+      streamFrom(finalSource),
+      translation,
+    )) {
+      finalEvents.push(event)
+    }
+    const finalDone = finalEvents.find(
+      (event) =>
+        event.type === "response.output_item.done"
+        && event.item.type === "message",
+    )
+    expect(finalDone?.type).toBe("response.output_item.done")
+    if (
+      finalDone?.type === "response.output_item.done"
+      && finalDone.item.type === "message"
+    ) {
+      expect(finalDone.item.phase).toBe("final_answer")
+    }
+  })
 })

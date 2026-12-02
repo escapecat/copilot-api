@@ -166,6 +166,10 @@ export function translateAssistantOutput(
   registry: MessagesToolRegistry,
 ): Array<ResponseOutputItem> {
   const output: Array<ResponseOutputItem> = []
+  const hasToolUse =
+    response.stop_reason === "tool_use"
+    || response.content.some((block) => block.type === "tool_use")
+  const messagePhase = hasToolUse ? "commentary" : "final_answer"
   for (const [index, block] of response.content.entries()) {
     if (block.type === "thinking") {
       output.push({
@@ -187,6 +191,7 @@ export function translateAssistantOutput(
         type: "message",
         role: "assistant",
         status: "completed",
+        phase: messagePhase,
         content: [
           {
             type: "output_text",

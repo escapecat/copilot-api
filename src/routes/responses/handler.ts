@@ -154,6 +154,12 @@ export const handleResponses = async (c: Context) => {
       `Omitted ${sanitizedImageCount} oversized input image(s) before forwarding to Copilot Responses`,
     )
   }
+  const normalizedImageDetailCount = normalizeInputImageDetails(payload)
+  if (normalizedImageDetailCount > 0) {
+    logger.debug(
+      `Normalized ${normalizedImageDetailCount} unsupported input image detail value(s) before forwarding to Copilot Responses`,
+    )
+  }
   if (useMessagesFallback) {
     filterReasoningForTransport(payload, true)
     return await handleResponsesViaMessages(c, {
@@ -205,13 +211,6 @@ export const handleResponses = async (c: Context) => {
   if (sanitizedUnsupportedFieldCount > 0) {
     logger.debug(
       `Removed ${sanitizedUnsupportedFieldCount} unsupported input field(s) before forwarding to Copilot Responses`,
-    )
-  }
-
-  const normalizedImageDetailCount = normalizeInputImageDetails(payload)
-  if (normalizedImageDetailCount > 0) {
-    logger.debug(
-      `Normalized ${normalizedImageDetailCount} unsupported input image detail value(s) before forwarding to Copilot Responses`,
     )
   }
 
