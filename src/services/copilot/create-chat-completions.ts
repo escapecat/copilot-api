@@ -6,6 +6,7 @@ import type { SubagentMarker } from "~/lib/http/subagent"
 import type {
   ChatCompletionResponse,
   ChatCompletionsPayload,
+  Message,
 } from "~/lib/types/chat-completions"
 
 import {
@@ -25,6 +26,63 @@ import {
   COPILOT_CHAT_COMPLETIONS_MAX_REQUEST_BYTES,
 } from "./chat-completions-budget"
 
+const isGeminiChatModel = (model: string): boolean =>
+  /^gemini-/i.test(model.trim())
+
+const hasNonEmptyAssistantContent = (content: Message["content"]): boolean => {
+  if (typeof content === "string") {
+    return content.trim().length > 0
+  }
+  if (Array.isArray(content)) {
+    return content.some((part) =>
+      part.type === "text" ? part.text.trim().length > 0 : true,
+    )
+  }
+  return false
+}
+
+/**
+ * GitHub Copilot's Gemini /chat/completions backend silently drops `content`
+ * on assistant messages that also carry `tool_calls`, causing Gemini to forget
+ * commentary it just emitted and repeat the same answer across tool steps.
+ * Splitting mixed assistant turns into a text-only assistant message followed
+ * by the reasoning_opaque + tool_calls assistant message preserves both text
+ * visibility and tool-call thought signatures.
+ */
+export const normalizeCopilotGeminiAssistantMessages = (
+  payload: ChatCompletionsPayload,
+): ChatCompletionsPayload => {
+  if (!isGeminiChatModel(payload.model)) {
+    return payload
+  }
+
+  let changed = false
+  const messages: Array<Message> = []
+  for (const message of payload.messages) {
+    if (
+      message.role === "assistant"
+      && Array.isArray(message.tool_calls)
+      && message.tool_calls.length > 0
+      && hasNonEmptyAssistantContent(message.content)
+    ) {
+      changed = true
+      messages.push(
+        {
+          role: "assistant",
+          content: message.content,
+        },
+        {
+          ...message,
+          content: null,
+        },
+      )
+    } else {
+      messages.push(message)
+    }
+  }
+  return changed ? { ...payload, messages } : payload
+}
+
 export const createChatCompletions = async (
   payload: ChatCompletionsPayload,
   options: {
@@ -37,6 +95,7 @@ export const createChatCompletions = async (
 ) => {
   if (!state.copilotToken) throw new Error("Copilot token not found")
 
+  payload = normalizeCopilotGeminiAssistantMessages(payload)
   const budgeted = budgetCopilotChatCompletionsPayload(payload, {
     maxRequestBytes: COPILOT_CHAT_COMPLETIONS_MAX_REQUEST_BYTES,
     maxPromptImages: 50,

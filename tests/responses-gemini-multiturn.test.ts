@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test"
 
 import { translateToOpenAI } from "~/routes/messages/completions-translation"
 import { translateResponsesToMessages } from "~/routes/responses/messages-translation"
+import { normalizeCopilotGeminiAssistantMessages } from "~/services/copilot/create-chat-completions"
 
 describe("Gemini Responses to Chat Completions multi-turn normalization", () => {
   test("flattens plain-text assistant history to string while preserving tool calls and call IDs", () => {
@@ -218,5 +219,88 @@ describe("Gemini Responses to Chat Completions multi-turn normalization", () => 
       role: "user",
       content: [{ type: "text", text: "Follow up after cancel" }],
     })
+  })
+
+  test("splits Gemini assistant commentary from tool_calls while preserving reasoning_opaque and non-Gemini payloads", () => {
+    const geminiPayload = normalizeCopilotGeminiAssistantMessages({
+      model: "gemini-4-neon",
+      messages: [
+        { role: "user", content: "Explain workspace handling and run build." },
+        {
+          role: "assistant",
+          content: "Mori v2 manages workspaces per device.",
+          reasoning_text: "Checking build",
+          reasoning_opaque: "sig_abc123",
+          tool_calls: [
+            {
+              id: "call_1",
+              type: "function",
+              function: { name: "exec", arguments: "{}" },
+            },
+          ],
+        },
+        { role: "tool", tool_call_id: "call_1", content: "build ok" },
+      ],
+    })
+
+    expect(geminiPayload.messages).toEqual([
+      { role: "user", content: "Explain workspace handling and run build." },
+      {
+        role: "assistant",
+        content: "Mori v2 manages workspaces per device.",
+      },
+      {
+        role: "assistant",
+        content: null,
+        reasoning_text: "Checking build",
+        reasoning_opaque: "sig_abc123",
+        tool_calls: [
+          {
+            id: "call_1",
+            type: "function",
+            function: { name: "exec", arguments: "{}" },
+          },
+        ],
+      },
+      { role: "tool", tool_call_id: "call_1", content: "build ok" },
+    ])
+
+    const nonGemini = {
+      model: "gpt-6.1-sol",
+      messages: [
+        {
+          role: "assistant" as const,
+          content: "Running build now.",
+          tool_calls: [
+            {
+              id: "call_2",
+              type: "function" as const,
+              function: { name: "exec", arguments: "{}" },
+            },
+          ],
+        },
+      ],
+    }
+    expect(normalizeCopilotGeminiAssistantMessages(nonGemini)).toBe(nonGemini)
+
+    const whitespaceOnly = {
+      model: "gemini-4-neon",
+      messages: [
+        {
+          role: "assistant" as const,
+          content: "   ",
+          tool_calls: [
+            {
+              id: "call_3",
+              type: "function" as const,
+              function: { name: "exec", arguments: "{}" },
+            },
+          ],
+        },
+      ],
+    }
+    expect(normalizeCopilotGeminiAssistantMessages(whitespaceOnly)).toBe(
+      whitespaceOnly,
+    )
   })
 })
