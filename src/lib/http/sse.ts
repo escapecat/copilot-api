@@ -25,10 +25,9 @@ export async function writeSSEIfConnected(
 
   try {
     await stream.writeSSE(message)
-    if (
-      timing
-      && (isProtocolCompletion(eventType) || isProtocolCompletion(message.event))
-    ) {
+    const completed =
+      isProtocolCompletion(eventType) || isProtocolCompletion(message.event)
+    if (timing && completed) {
       timing.protocolCompleted = true
     }
     return true

@@ -294,7 +294,7 @@ describe("Copilot Chat Completions request byte budget", () => {
     })
     expect(result.omitted).toBe(1)
     expect(result.payload.messages[0]?.content).toEqual([
-      { type: "text", text: expect.stringContaining("Historical image omitted") },
+      { type: "text", text: OMITTED_HISTORY_IMAGE_TEXT },
       { type: "image_url", image_url: { url: "https://a.b/2" } },
     ])
     expect(result.payload.messages[2]?.content).toEqual(

@@ -69,16 +69,14 @@ export const budgetCopilotChatCompletionsPayload = (
   omitted: number
   bodyBytes: number
 } => {
+  const normalized =
+    typeof options === "number" ? { maxRequestBytes: options } : options
   const maxRequestBytes =
-    typeof options === "number" ?
-      options
-    : (options.maxRequestBytes ?? COPILOT_CHAT_COMPLETIONS_MAX_REQUEST_BYTES)
+    normalized.maxRequestBytes ?? COPILOT_CHAT_COMPLETIONS_MAX_REQUEST_BYTES
+  const rawMaxImages = normalized.maxPromptImages
   const maxPromptImages =
-    typeof options === "number" ?
-      undefined
-    : typeof options.maxPromptImages === "number"
-        && options.maxPromptImages > 0 ?
-      options.maxPromptImages
+    typeof rawMaxImages === "number" && rawMaxImages > 0 ?
+      rawMaxImages
     : undefined
 
   const initialBody = JSON.stringify(payload)
