@@ -101,4 +101,122 @@ describe("Gemini Responses to Chat Completions multi-turn normalization", () => 
       "Postlogin runs with isolated execution and cache.",
     )
   })
+
+  test("keeps tool responses paired when a user steer interrupts between tool call and output", () => {
+    const translated = translateResponsesToMessages(
+      {
+        model: "gemini-4-neon",
+        instructions: "Help the user.",
+        tools: [
+          {
+            type: "function",
+            name: "run_cmd",
+            description: "Run command",
+            parameters: { type: "object", properties: {} },
+          },
+        ],
+        input: [
+          { type: "message", role: "user", content: "Start task" },
+          {
+            type: "function_call",
+            call_id: "call_1",
+            name: "run_cmd",
+            arguments: "{}",
+          },
+          {
+            type: "function_call",
+            call_id: "call_2",
+            name: "run_cmd",
+            arguments: "{}",
+          },
+          { type: "message", role: "user", content: "Steer while running" },
+          {
+            type: "function_call_output",
+            call_id: "call_1",
+            output: "out 1",
+          },
+          {
+            type: "message",
+            role: "developer",
+            content: "<tools> Added deferred tool namespaces </tools>",
+          },
+          {
+            type: "function_call_output",
+            call_id: "call_2",
+            output: "out 2",
+          },
+        ],
+      },
+      {
+        model: "gemini-4-neon",
+        publicModel: "gemini-4-neon",
+        toolCallTips: false,
+      },
+    )
+
+    const openAI = translateToOpenAI(translated.messagesPayload)
+    const assistantIndex = openAI.messages.findIndex(
+      (message) => message.role === "assistant",
+    )
+    expect(assistantIndex).toBeGreaterThan(-1)
+    expect(openAI.messages[assistantIndex + 1]).toMatchObject({
+      role: "tool",
+      tool_call_id: "call_1",
+      content: "out 1",
+    })
+    expect(openAI.messages[assistantIndex + 2]).toMatchObject({
+      role: "tool",
+      tool_call_id: "call_2",
+      content: "out 2",
+    })
+    expect(openAI.messages[assistantIndex + 3]).toMatchObject({
+      role: "user",
+      content: "Steer while running",
+    })
+  })
+
+  test("synthesizes missing tool results for interrupted assistant tool calls", () => {
+    const translated = translateResponsesToMessages(
+      {
+        model: "gemini-4-neon",
+        instructions: "Help the user.",
+        tools: [
+          {
+            type: "function",
+            name: "run_cmd",
+            description: "Run command",
+            parameters: { type: "object", properties: {} },
+          },
+        ],
+        input: [
+          { type: "message", role: "user", content: "First try" },
+          {
+            type: "function_call",
+            call_id: "call_aborted",
+            name: "run_cmd",
+            arguments: "{}",
+          },
+          { type: "message", role: "user", content: "Follow up after cancel" },
+        ],
+      },
+      {
+        model: "gemini-4-neon",
+        publicModel: "gemini-4-neon",
+        toolCallTips: false,
+      },
+    )
+
+    const openAI = translateToOpenAI(translated.messagesPayload)
+    const assistantIndex = openAI.messages.findIndex(
+      (message) => message.role === "assistant",
+    )
+    expect(openAI.messages[assistantIndex + 1]).toMatchObject({
+      role: "tool",
+      tool_call_id: "call_aborted",
+    })
+    expect(openAI.messages[assistantIndex + 2]).toMatchObject({
+      role: "user",
+      content: "Follow up after cancel",
+    })
+  })
 })

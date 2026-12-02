@@ -37,6 +37,8 @@ import { getPromptCacheKey } from "~/lib/utils"
 export const THINKING_TEXT = "Thinking..."
 export const RICH_TOOL_RESULT_MOVED_TEXT =
   "Rich tool result content was moved to a user message because this upstream does not support it in tool messages."
+export const MISSING_TOOL_RESULT_TEXT =
+  "[Tool call did not return a result before the next turn.]"
 
 interface TranslationCapabilities {
   supportPdf: boolean
@@ -216,7 +218,90 @@ function translateAnthropicMessagesToOpenAI(
     }
     return handleAssistantMessage(message, modelId, capabilities)
   })
-  return [...systemMessages, ...otherMessages]
+  return normalizeOpenAIToolCallPairing([...systemMessages, ...otherMessages])
+}
+
+function convertOrphanToolToUser(message: Message): Message | null {
+  if (typeof message.content === "string") {
+    return message.content ? { role: "user", content: message.content } : null
+  }
+  if (Array.isArray(message.content) && message.content.length > 0) {
+    return { role: "user", content: message.content }
+  }
+  return null
+}
+
+/**
+ * Ensure every assistant message with tool_calls (when followed by later
+ * messages) is immediately followed by exactly one tool message per tool_call
+ * ID, moving interleaved user/steer messages after the tool batch and
+ * synthesizing missing results so strict Gemini validators never reject with
+ * invalid_tool_call_format.
+ */
+export function normalizeOpenAIToolCallPairing(
+  messages: Array<Message>,
+): Array<Message> {
+  const normalized: Array<Message> = []
+  let index = 0
+
+  while (index < messages.length) {
+    const current = messages[index]
+    if (current.role === "tool") {
+      const converted = convertOrphanToolToUser(current)
+      if (converted) normalized.push(converted)
+      index += 1
+      continue
+    }
+
+    const toolCalls =
+      current.role === "assistant" && Array.isArray(current.tool_calls) ?
+        current.tool_calls
+      : []
+    if (toolCalls.length === 0 || index === messages.length - 1) {
+      normalized.push(current)
+      index += 1
+      continue
+    }
+
+    const callIds = toolCalls.map((call) => call.id)
+    const expectedIds = new Set(callIds)
+    const matchedById = new Map<string, Message>()
+    const deferred: Array<Message> = []
+
+    let cursor = index + 1
+    while (cursor < messages.length) {
+      const candidate = messages[cursor]
+      if (candidate.role === "assistant" || candidate.role === "system") {
+        break
+      }
+      if (candidate.role === "tool") {
+        const callId = candidate.tool_call_id ?? ""
+        if (expectedIds.has(callId)) {
+          if (!matchedById.has(callId)) {
+            matchedById.set(callId, candidate)
+          }
+        } else {
+          const converted = convertOrphanToolToUser(candidate)
+          if (converted) deferred.push(converted)
+        }
+      } else {
+        deferred.push(candidate)
+      }
+      cursor += 1
+    }
+
+    normalized.push(current)
+    for (const callId of callIds) {
+      normalized.push(
+        matchedById.get(callId)
+          ?? createToolMessage(callId, MISSING_TOOL_RESULT_TEXT),
+      )
+    }
+    normalized.push(...deferred)
+    index = cursor
+  }
+
+  return normalized
 }
 
 function handleSystemPrompt(
