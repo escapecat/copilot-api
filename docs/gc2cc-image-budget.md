@@ -103,3 +103,12 @@ Starting with `2.10.1-gc2cc.5`:
   (`response.completed`, `response.incomplete`, or `message_stop`) record
   `request_outcome: "completed"` even when the client closes the connection
   before EOF.
+
+Starting with `2.10.1-gc2cc.6`:
+
+- `translateToOpenAI` normalizes OpenAI Chat Completions tool-call pairing so
+  every assistant message with `tool_calls` is immediately followed by exactly
+  one `role: "tool"` response per `tool_call_id` (reordering interleaved user
+  or developer steer messages after the tool batch, deduplicating repeated IDs,
+  converting orphaned tool outputs, and synthesizing missing results from
+  interrupted turns) to prevent Gemini `invalid_tool_call_format` errors.
