@@ -19,9 +19,15 @@ describe("SSE request outcome classification", () => {
     } as unknown as GatewayPlugins
 
     const app = new Hono()
-    app.use("*", async (c, next) => {
+    app.use("*", async (_c, next) => {
       await requestContext.run(
-        { traceId: "trace-1", userAgent: "codex_cli_rs/0.171.0" },
+        {
+          traceId: "trace-1",
+          startTime: Date.now(),
+          userAgent: "codex_cli_rs/0.171.0",
+          sessionAffinity: undefined,
+          parentSessionId: undefined,
+        },
         next,
       )
     })
@@ -57,9 +63,15 @@ describe("SSE request outcome classification", () => {
     } as unknown as GatewayPlugins
 
     const app = new Hono()
-    app.use("*", async (c, next) => {
+    app.use("*", async (_c, next) => {
       await requestContext.run(
-        { traceId: "trace-2", userAgent: "codex_cli_rs/0.171.0" },
+        {
+          traceId: "trace-2",
+          startTime: Date.now(),
+          userAgent: "codex_cli_rs/0.171.0",
+          sessionAffinity: undefined,
+          parentSessionId: undefined,
+        },
         next,
       )
     })
