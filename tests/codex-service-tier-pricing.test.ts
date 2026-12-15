@@ -95,6 +95,20 @@ describe("Codex service tier price estimates", () => {
     })
   }
 
+  test("uses flat Codex rates for GPT-6.3 Astra without cache write charges", () => {
+    expect(
+      resolveTokenUsageCost({
+        ...usage,
+        input_tokens: 272_001,
+        model: "gpt-6.3-astra",
+      }),
+    ).toEqual({
+      currency: "USD",
+      source: "builtin",
+      total_cost_nanos: 2_176_824_000,
+    })
+  })
+
   test("normalizes the provider, model, and tier names", () => {
     expect(
       resolveTokenUsageCost({
@@ -105,6 +119,26 @@ describe("Codex service tier price estimates", () => {
       })?.total_cost_nanos,
     ).toBe(4_330_000)
   })
+
+  test.each([
+    { plan: "ent26", tier: "fast", multiplier: 1 },
+    { plan: "ent26", tier: "priority", multiplier: 1 },
+    { plan: "ent26", tier: "ultrafast", multiplier: 6 },
+    { plan: "enterprise", tier: "fast", multiplier: 2 },
+    { plan: "plus", tier: "priority", multiplier: 2 },
+    { plan: undefined, tier: "fast", multiplier: 2 },
+  ])(
+    "uses the subscription plan in Fast estimates: %j",
+    ({ plan, tier, multiplier }) => {
+      expect(
+        resolveTokenUsageCost({
+          ...usage,
+          codexPlanType: plan,
+          serviceTier: tier,
+        })?.total_cost_nanos,
+      ).toBe(2_165_000 * multiplier)
+    },
+  )
 
   for (const tier of [undefined, null, "auto", "flex", "unknown", ""]) {
     test(`uses standard pricing for an unresolved tier ${String(tier)}`, () => {

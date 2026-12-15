@@ -9,6 +9,11 @@ import type {
   ResponsesResult,
 } from "~/lib/types/responses"
 
+import {
+  replayedCopilotInput,
+  replayedCopilotInputWithoutState,
+} from "./fixtures/responses"
+
 type ListenerEvent = {
   data?: unknown
   error?: unknown
@@ -212,13 +217,17 @@ await mock.module("undici", () => ({
   WebSocket: MockWebSocket,
 }))
 
-const { state } = await import("~/lib/state")
-const { getConfig, invalidateConfigCache } = await import("~/lib/config")
-const { PATHS } = await import("~/lib/storage/paths")
+const { state } = await import("@copilot-api/runtime/state")
+const { getConfig, invalidateConfigCache } =
+  await import("@copilot-api/runtime/config")
+const { PATHS } = await import("@copilot-api/runtime/storage/paths")
 const { createResponses, COPILOT_RESPONSES_WEBSOCKET_MAX_MESSAGE_BYTES } =
   await import("~/services/copilot/create-responses")
 const {
+  closeAllPooledWebSockets,
   createPooledWebSocketStream,
+  getResponsesWebSocketPoolDiagnostics,
+  MAX_POOLED_WEBSOCKET_AGE_MS,
   ResponsesWebSocketInactivityTimeoutError,
   ResponsesWebSocketMessageTooLargeError,
   ResponsesWebSocketOpenTimeoutError,
@@ -229,9 +238,8 @@ const {
   decodeResponsesWebSocketChunk,
   getResponsesStreamTerminalDisposition,
 } = await import("~/services/responses-websocket-helpers")
-const { createContinuableResponsesWebSocketStream } = await import(
-  "~/services/responses-websocket-continuation"
-)
+const { createContinuableResponsesWebSocketStream } =
+  await import("~/services/responses-websocket-continuation")
 
 const originalState = {
   accountType: state.accountType,
@@ -334,7 +342,7 @@ test.each([
 ])(
   "Responses websocket preserves output token replay include for unlisted models with config %j",
   async ({ models }) => {
-    getConfig().noEncryptedOutputModels = models
+    getConfig().noEncryptedOutputModels = models ? [...models] : undefined
     const payload: ResponsesPayload = {
       include: ["reasoning.encrypted_content", "output.encrypted_content"],
       input: "hello",
@@ -444,6 +452,45 @@ test("Responses websocket pool reuses the same connection for matching pool keys
   expect(MockWebSocket.instances[0]?.sent).toHaveLength(2)
 })
 
+test("Responses websocket pool replaces a connection once it reaches the maximum age", async () => {
+  let now = Date.now()
+  const dateNow = spyOn(Date, "now").mockImplementation(() => now)
+  try {
+    await collectResponsesStream("request-max-age")
+    now += MAX_POOLED_WEBSOCKET_AGE_MS - 1
+    await collectResponsesStream("request-max-age")
+    expect(MockWebSocket.instances).toHaveLength(1)
+
+    now += 1
+    await collectResponsesStream("request-max-age")
+
+    expect(MockWebSocket.instances).toHaveLength(2)
+    expect(MockWebSocket.instances[0]?.sent).toHaveLength(2)
+    expect(MockWebSocket.instances[0]?.readyState).toBe(MockWebSocket.CLOSED)
+    expect(MockWebSocket.instances[1]?.sent).toHaveLength(1)
+  } finally {
+    dateNow.mockRestore()
+  }
+})
+
+test("Responses websocket pool closes a connection that reaches the maximum age during a request", async () => {
+  let now = Date.now()
+  const dateNow = spyOn(Date, "now").mockImplementation(() => now)
+  MockWebSocket.autoComplete = false
+  try {
+    const request = collectResponsesStream("request-aged-in-flight")
+    await waitFor(() => MockWebSocket.instances[0]?.sent.length === 1)
+    now += MAX_POOLED_WEBSOCKET_AGE_MS
+    MockWebSocket.instances[0]?.completeLatestResponse()
+    await request
+
+    expect(MockWebSocket.instances[0]?.readyState).toBe(MockWebSocket.CLOSED)
+    await expectNextRequestUsesNewConnection("request-aged-in-flight")
+  } finally {
+    dateNow.mockRestore()
+  }
+})
+
 test("Responses websocket discards a connection after a server error event", async () => {
   MockWebSocket.autoComplete = false
   const chunksPromise = collectStreamChunks(
@@ -468,6 +515,87 @@ test("Responses websocket discards a connection after a server error event", asy
 
   await expectNextRequestUsesNewConnection("request-error")
 })
+
+const emitRejectedInputItemError = (websocket?: MockWebSocket): void => {
+  websocket?.emitMessage(
+    JSON.stringify({
+      error: {
+        code: "bad_request",
+        message: "input item ID does not belong to this connection",
+      },
+      type: "error",
+    }),
+  )
+}
+
+test("Responses websocket retries explicit compaction once without rejected item state", async () => {
+  MockWebSocket.autoComplete = false
+  const trigger = { type: "compaction_trigger" }
+  const input = [...replayedCopilotInput, trigger]
+  const payload: ResponsesPayload = {
+    input: structuredClone(input),
+    model: "gpt-test",
+    stream: true,
+  }
+  const chunksPromise = collectStreamChunks(
+    (await createResponses(payload, {
+      initiator: "user",
+      requestId: "request-rejected-items",
+      transport: "websocket",
+      vision: false,
+    })) as AsyncIterable<unknown>,
+  )
+  await waitFor(() => MockWebSocket.instances[0]?.sent.length === 1)
+  emitRejectedInputItemError(MockWebSocket.instances[0])
+  await waitFor(() => MockWebSocket.instances[1]?.sent.length === 1)
+  MockWebSocket.instances[1]?.completeLatestResponse()
+
+  const chunks = await chunksPromise
+  expect(chunks.map((chunk) => chunk.event)).toEqual(["response.completed"])
+  expect(MockWebSocket.instances[0]?.readyState).toBe(MockWebSocket.CLOSED)
+  const [first, retry] = MockWebSocket.instances.map(
+    (websocket) => JSON.parse(websocket.sent[0] ?? "") as ResponsesPayload,
+  )
+  expect(first?.input).toEqual(input)
+  expect(retry?.input).toEqual([...replayedCopilotInputWithoutState, trigger])
+  expect(payload.input).toEqual(input)
+})
+
+test.each([
+  {
+    name: "ordinary turn with a previous summary",
+    input: replayedCopilotInput,
+  },
+  {
+    name: "nonterminal trigger",
+    input: [{ type: "compaction_trigger" }, ...replayedCopilotInput],
+  },
+  {
+    name: "compaction without item state",
+    input: [
+      ...replayedCopilotInputWithoutState,
+      { type: "compaction_trigger" },
+    ],
+  },
+])(
+  "Responses websocket forwards rejected input without retry for $name",
+  async ({ input }) => {
+    MockWebSocket.autoComplete = false
+    const chunksPromise = collectStreamChunks(
+      await startResponsesStream("request-rejected-input", [...input]),
+    )
+    await waitFor(() => MockWebSocket.instances[0]?.sent.length === 1)
+    MockWebSocket.autoComplete = true
+    emitRejectedInputItemError(MockWebSocket.instances[0])
+
+    const chunks = await chunksPromise
+    expect(chunks.map((chunk) => chunk.event)).toEqual(["error"])
+    expect(chunks[0].data).toContain(
+      "input item ID does not belong to this connection",
+    )
+    expect(MockWebSocket.instances).toHaveLength(1)
+  },
+)
 
 test("Responses websocket discards a connection after a response.failed event", async () => {
   MockWebSocket.autoComplete = false
@@ -1195,10 +1323,11 @@ const getRejectedError = async (promise: Promise<unknown>): Promise<Error> => {
 
 const startResponsesStream = async (
   requestId: string,
+  input: ResponsesPayload["input"] = "hello",
 ): Promise<AsyncIterable<unknown>> =>
   (await createResponses(
     {
-      input: "hello",
+      input,
       model: "gpt-test",
       stream: true,
     },
@@ -1981,6 +2110,14 @@ test.each([
     failOpen: false,
   },
   {
+    name: "image limit error",
+    mib: 17,
+    status: 400,
+    code: "invalid_prompt",
+    json413: false,
+    failOpen: false,
+  },
+  {
     name: "empty error body",
     mib: 17,
     status: 502,
@@ -2015,7 +2152,13 @@ test.each([
         return Promise.resolve(
           Response.json(
             {
-              error: { code: "invalid_request_body", message: "Invalid input" },
+              error: {
+                code: "invalid_request_body",
+                message:
+                  code === "invalid_prompt" ?
+                    "Exceeded maximum number of images (50) allowed in the request."
+                  : "Invalid input",
+              },
             },
             { status },
           ),
@@ -2346,4 +2489,79 @@ test("Copilot preserves the pooled checkpoint after a local oversized delta reje
       input: compactInput.slice(-2),
     })
   })
+})
+
+test("evicts least recently used idle pooled websockets when maxIdleConnections is exceeded and closes all on shutdown", async () => {
+  let maxObservedActiveRequests = 0
+  const runPooledTurn = async (poolKey: string, maxIdleConnections: number) => {
+    const stream = createPooledWebSocketStream(
+      {
+        headers: {},
+        payload: { model: "gpt-test" },
+        poolKey,
+        url: "wss://api.githubcopilot.com/responses",
+      },
+      {
+        createChunk: (data) => {
+          maxObservedActiveRequests = Math.max(
+            maxObservedActiveRequests,
+            getResponsesWebSocketPoolDiagnostics().activeRequests,
+          )
+          const parsed = JSON.parse(data) as { type?: string }
+          return { data, event: parsed.type }
+        },
+        getTerminalDisposition: (chunk) =>
+          chunk.event === "response.completed" ? "reuse" : "continue",
+        maxBufferedBytes: 1024 * 64,
+        maxBufferedMessages: 32,
+        maxIdleConnections,
+        openErrorMessage: "open error",
+        openTimeoutMs: 500,
+        poolIdleTimeoutMs: 60_000,
+        streamErrorMessage: "stream error",
+        streamInactivityTimeoutMs: 500,
+        terminalChunkMissingMessage: "missing terminal",
+      },
+    )
+    await collectStreamChunks(stream)
+  }
+
+  try {
+    await runPooledTurn("lru-a", 2)
+    await runPooledTurn("lru-b", 2)
+    // Touch lru-a so lru-b becomes the least recently used idle connection.
+    await runPooledTurn("lru-a", 2)
+    expect(MockWebSocket.instances).toHaveLength(2)
+    expect(MockWebSocket.instances[0].readyState).toBe(MockWebSocket.OPEN)
+    expect(MockWebSocket.instances[1].readyState).toBe(MockWebSocket.OPEN)
+    expect(maxObservedActiveRequests).toBe(1)
+    expect(getResponsesWebSocketPoolDiagnostics()).toMatchObject({
+      activeRequests: 0,
+      idleConnections: 2,
+      totalPooledRequests: 3,
+    })
+
+    // Adding a third idle socket evicts lru-b (instances[1]), keeping lru-a and lru-c open.
+    await runPooledTurn("lru-c", 2)
+    expect(MockWebSocket.instances).toHaveLength(3)
+    expect(MockWebSocket.instances[0].readyState).toBe(MockWebSocket.OPEN)
+    expect(MockWebSocket.instances[1].readyState).toBe(MockWebSocket.CLOSED)
+    expect(MockWebSocket.instances[2].readyState).toBe(MockWebSocket.OPEN)
+
+    // maxIdleConnections = 0 closes the connection immediately after completion.
+    await runPooledTurn("lru-zero", 0)
+    expect(MockWebSocket.instances[3].readyState).toBe(MockWebSocket.CLOSED)
+
+    // Shutdown cleanup closes all remaining pooled sockets.
+    closeAllPooledWebSockets()
+    expect(MockWebSocket.instances[0].readyState).toBe(MockWebSocket.CLOSED)
+    expect(MockWebSocket.instances[2].readyState).toBe(MockWebSocket.CLOSED)
+    expect(getResponsesWebSocketPoolDiagnostics()).toMatchObject({
+      activeRequests: 0,
+      idleConnections: 0,
+      totalPooledRequests: 0,
+    })
+  } finally {
+    closeAllPooledWebSockets()
+  }
 })

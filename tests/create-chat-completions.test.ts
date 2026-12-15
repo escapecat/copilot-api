@@ -2,9 +2,9 @@ import { afterEach, beforeEach, expect, mock, test } from "bun:test"
 
 import type { ChatCompletionsPayload } from "~/lib/types/chat-completions"
 
-import { state } from "~/lib/state"
 import { HTTPError } from "~/lib/http/error"
 import { COPILOT_CHAT_COMPLETIONS_MAX_REQUEST_BYTES } from "~/services/copilot/chat-completions-budget"
+import { state } from "@copilot-api/runtime/state"
 import { createChatCompletions } from "~/services/copilot/create-chat-completions"
 
 const originalFetch = globalThis.fetch

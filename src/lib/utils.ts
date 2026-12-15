@@ -2,9 +2,9 @@ import type { Context } from "hono"
 
 import { createHash, randomUUID } from "node:crypto"
 
-import type { ResponsesStream } from "~/lib/types/responses"
+import type { ResponsesPayload, ResponsesStream } from "~/lib/types/responses"
 
-import { state } from "./state"
+import { state } from "@copilot-api/runtime/state"
 import { requestContext } from "./http/request-context"
 
 export const sleep = (ms: number) =>
@@ -21,6 +21,11 @@ export const isAsyncIterable = <T>(value: unknown): value is AsyncIterable<T> =>
 
 export const isResponsesStream = (value: unknown): value is ResponsesStream =>
   isAsyncIterable<unknown>(value)
+
+export const hasTerminalCompactionTrigger = ({
+  input,
+}: ResponsesPayload): boolean =>
+  Array.isArray(input) && input.at(-1)?.type === "compaction_trigger"
 
 interface PayloadMessage {
   role?: string
@@ -86,8 +91,8 @@ export const getRootSessionIdFromHeaders = (c: Context): string | undefined =>
   || c.req.header("x-session-id")?.trim()
   || undefined
 
-// Shared by the request context and the Responses route. The codex thread id
-// counts as a client request id, so it is accepted as the last resort.
+// Shared by the request context and the Responses route. Codex CLI carries its
+// thread ID in x-client-request-id, and thread-id is accepted as the last resort.
 export const getSessionAffinityFromHeaders = (
   c: Context,
 ): string | undefined => {

@@ -18,23 +18,27 @@ import {
   serializeConfig,
   setConfigValue,
   type ConfigObject,
-} from '../lib/config-editor'
+} from '@copilot-api/core/config-editor'
 import {
   ConfigEditorError,
   unwrapConfigEditorReply,
   type ConfigEditorErrorCode,
-} from '../lib/config-editor-errors'
+} from '@copilot-api/core/config-editor-errors'
 import {
   configFields,
   configSections,
   type ConfigSection,
-} from '../lib/config-fields'
+} from '../../shared/config-fields'
 import {
   buildModelMappingsFromRows,
   modelMappingsToRows,
+  readModelMappingStrategy,
   type ModelMappingRow,
 } from '../lib/model-mappings-editor'
-import type { AppConfigDocument, AppConfigSaveResult } from '../types/ipc'
+import type {
+  AppConfigDocument,
+  AppConfigSaveResult,
+} from '../../shared/types/ipc'
 import ModelMappingsPage from './ModelMappingsPage'
 
 const buttonClass = `${secondaryButtonClass} px-3 py-1.5 text-[13px]`
@@ -83,12 +87,19 @@ function mappingRows(
 ): ModelMappingRow[] {
   const value = config.modelMappings ?? defaults.modelMappings
   if (!isConfigObject(value)) return []
+  const strategies = config.modelMappingStrategies
+  const listed = config.listedModelMappings
   return modelMappingsToRows(
     Object.fromEntries(
       Object.entries(value).filter(
-        (entry): entry is [string, string] => typeof entry[1] === 'string',
+        (entry): entry is [string, string | string[]] =>
+          typeof entry[1] === 'string'
+          || (Array.isArray(entry[1])
+            && entry[1].every((item) => typeof item === 'string')),
       ),
     ),
+    isConfigObject(strategies) ? strategies : undefined,
+    Array.isArray(listed) ? listed : undefined,
   )
 }
 
@@ -297,8 +308,25 @@ export default function AdvancedConfigPage({
   const updateField = (path: string, value: unknown) => {
     if (draft.config) updateFormConfig(setFormField(draft.config, path, value))
   }
-  const changeMappings = (nextRows: ModelMappingRow[]) => {
+  const changeMappings = (editedRows: ModelMappingRow[]) => {
+    if (!draft.config) return
     requestSeqRef.current += 1
+    const currentStrategies = draft.config.modelMappingStrategies
+    const unmappedStrategies =
+      isConfigObject(currentStrategies) ? { ...currentStrategies } : {}
+    const currentMappings = draft.config.modelMappings ?? defaults.modelMappings
+    // Preserve strategies configured in JSON for aliases outside the form.
+    if (isConfigObject(currentMappings)) {
+      for (const source of Object.keys(currentMappings)) {
+        delete unmappedStrategies[source]
+      }
+    }
+    const nextRows = editedRows.map((row) => {
+      const strategy =
+        row.strategy
+        ?? readModelMappingStrategy(unmappedStrategies[row.source.trim()])
+      return strategy === row.strategy ? row : { ...row, strategy }
+    })
     setRows(nextRows)
     const result = buildModelMappingsFromRows(nextRows)
     if (!result.ok) {
@@ -310,13 +338,39 @@ export default function AdvancedConfigPage({
       return
     }
     setMappingError('')
-    updateField('modelMappings', result.modelMappings)
+    const strategies = {
+      ...unmappedStrategies,
+      ...result.modelMappingStrategies,
+    }
+    const next = setFormField(
+      draft.config,
+      'modelMappings',
+      result.modelMappings,
+    )
+    const withStrategies = setFormField(
+      next,
+      'modelMappingStrategies',
+      (
+        Object.keys(strategies).length > 0
+          || equalConfigValue(baseline.config?.modelMappingStrategies, {})
+      ) ?
+        strategies
+      : undefined,
+    )
+    const listed =
+      result.listedModelMappings
+      ?? (Array.isArray(baseline.config?.listedModelMappings) ? [] : undefined)
+    updateFormConfig(
+      setFormField(withStrategies, 'listedModelMappings', listed),
+    )
   }
   const resetGroup = () => {
     if (!draft.config) return
     let next = draft.config
     if (section === 'mappings') {
       next = setFormField(next, 'modelMappings', undefined)
+      next = setFormField(next, 'modelMappingStrategies', undefined)
+      next = setFormField(next, 'listedModelMappings', undefined)
       setRows(mappingRows(next, defaults))
       setMappingError('')
     } else {

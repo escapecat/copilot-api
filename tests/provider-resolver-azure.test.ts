@@ -1,8 +1,8 @@
 import { beforeEach, describe, expect, mock, test } from "bun:test"
 
-import type { ResolvedProviderConfig } from "~/lib/config"
+import type { ResolvedProviderConfig } from "@copilot-api/runtime/config"
 
-const actualConfigModule = await import("~/lib/config")
+const actualConfigModule = await import("@copilot-api/runtime/config")
 
 let azureModuleImports = 0
 let credentialInstances = 0
@@ -26,7 +26,7 @@ const basicProviderConfig: ResolvedProviderConfig = {
   type: "anthropic",
 }
 
-await mock.module("~/lib/config", () => ({
+await mock.module("@copilot-api/runtime/config", () => ({
   ...actualConfigModule,
   getProviderConfig: (name: string) => {
     if (name === "foundry") {
@@ -59,9 +59,8 @@ await mock.module("@azure/identity", () => {
   }
 })
 
-const { resolveProviderConfig } = await import(
-  "~/lib/providers/provider-resolver"
-)
+const { resolveProviderConfig } =
+  await import("~/lib/providers/provider-resolver")
 
 const credentialInstancesAfterImport = credentialInstances
 const tokenProviderFactoriesAfterImport = tokenProviderFactories

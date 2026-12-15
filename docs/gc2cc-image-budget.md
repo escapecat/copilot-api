@@ -1,7 +1,7 @@
 # gc2cc historical-image request budget
 
 The maintained `gc2cc/stable` line tracks reviewed upstream releases (currently
-`v2.10.1`). Builds have their own `-gc2cc.N` version and versioned GitHub
+`v2.10.24`). Builds have their own `-gc2cc.N` version and versioned GitHub
 release tarballs with SHA-256 digests; the release workflow never replaces
 existing assets or publishes into the upstream npm namespace. This policy does
 not assert that GitHub has enabled server-side release immutability.

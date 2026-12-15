@@ -11,7 +11,7 @@ import {
   selectCodexAccountForDesktop,
   shouldStartInProviderMode,
 } from '../electron/provider-auth'
-import type { ProviderConfig } from '../../src/lib/config'
+import type { ProviderConfig } from '@copilot-api/runtime/config'
 
 describe('desktop provider auth', () => {
   test.each(['__default__', 'x-goog-api-key'] as const)(
@@ -97,6 +97,33 @@ describe('desktop provider auth', () => {
       pricingCurrency: 'CNY',
       type: 'anthropic',
     })
+  })
+
+  test('deduplicates the API key pool and preserves its routing strategy', () => {
+    let writtenProviderConfig: ProviderConfig | undefined
+
+    configureDesktopProvider(
+      {
+        apiKey: '  sk-primary \n\n sk-backup \r\n sk-primary \n env:DS_KEY ',
+        provider: 'deepseek',
+      },
+      {
+        getEnabledProviders: () => ['deepseek'],
+        getRawProviderConfig: () => ({ apiKeyStrategy: 'session-balanced' }),
+        setProviderConfig(_name, provider) {
+          writtenProviderConfig = provider
+          return provider
+        },
+      },
+    )
+
+    expect(writtenProviderConfig?.apiKey).toBe('sk-primary')
+    expect(writtenProviderConfig?.apiKeys).toEqual([
+      'sk-primary',
+      'sk-backup',
+      'env:DS_KEY',
+    ])
+    expect(writtenProviderConfig?.apiKeyStrategy).toBe('session-balanced')
   })
 
   test('configures a custom provider with normalized fields and preserved model settings', () => {
@@ -674,7 +701,10 @@ describe('desktop xAI login', () => {
       mode: 'provider',
       providers: ['xai'],
     })
-    expect(persist).toHaveBeenCalledWith(credentials, { alias: 'Work' })
+    expect(persist).toHaveBeenCalledWith(credentials, {
+      alias: 'Work',
+      providerRevision: null,
+    })
     expect(onAuth).toHaveBeenCalled()
     expect(onSaving).toHaveBeenCalled()
   })

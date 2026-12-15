@@ -4,12 +4,17 @@ import { getProxyForUrl } from "proxy-from-env"
 import { WebSocket } from "undici"
 
 import type { ResponsesStreamChunk } from "~/lib/http/responses-stream-event"
+import { registerProcessCleanup } from "~/lib/process-cleanup"
+import type { PooledWebSocketConnection } from "~/lib/types/responses-websocket"
 import { createResponsesWebSocketInterruption } from "~/services/responses-websocket-interrupt"
 
-export interface PooledWebSocketConnection {
-  readonly id: string
-  readonly closed: boolean
-}
+export type { PooledWebSocketConnection }
+
+export const DEFAULT_MAX_POOLED_IDLE_WEBSOCKETS = 64
+// Responses WebSocket servers end connections after 60 minutes. A request
+// sent on an older socket fails with "connection limit reached", so pooled
+// sockets are retired with a margin for responses still in flight.
+export const MAX_POOLED_WEBSOCKET_AGE_MS = 55 * 60 * 1000
 
 export interface PooledWebSocketRequest<TPayload> {
   headers: Record<string, string>
@@ -30,15 +35,14 @@ export interface PooledWebSocketRequest<TPayload> {
 // "continue": not a terminal chunk. "reuse": terminal, the socket may return to
 // the pool. "discard": terminal, the socket must be closed instead of pooled.
 export type PooledWebSocketTerminalDisposition =
-  | "continue"
-  | "discard"
-  | "reuse"
+  "continue" | "discard" | "reuse"
 
 export interface PooledWebSocketStreamOptions<TChunk> {
   createChunk: (data: string) => TChunk
   getTerminalDisposition: (chunk: TChunk) => PooledWebSocketTerminalDisposition
   maxBufferedBytes: number
   maxBufferedMessages: number
+  maxIdleConnections?: number
   openErrorMessage: string
   openTimeoutMs: number
   poolIdleTimeoutMs: number
@@ -60,15 +64,20 @@ type WebSocketMessageListener = (event: { data: unknown }) => void
 
 const websocketPool = new Map<string, PooledWebSocketEntry>()
 const websocketActiveRequests = new Map<string, number>()
+const textDecoder = new TextDecoder()
+let poolCleanupRegistered = false
 
 interface PooledWebSocketEntry {
   id: string
   closed: boolean
+  createdAt: number
   interruption?: ReturnType<typeof createResponsesWebSocketInterruption>
   idleMessageListener: WebSocketMessageListener | null
   idleTimer: ReturnType<typeof setTimeout> | null
+  maxIdleConnections: number
   poolIdleTimeoutMs: number
   requestCount: number
+  servedRequestCount: number
   websocket: WebSocketInstance | null
   websocketPromise: Promise<WebSocketInstance>
 }
@@ -226,7 +235,7 @@ const runPooledWebSocketRequest = async function* <
     (
       getPooledWebSocketActiveRequestCount(poolKey) === 0
       && previousEntry
-      && !previousEntry.closed
+      && isReusablePooledWebSocketEntry(previousEntry)
     ) ?
       previousEntry
     : undefined
@@ -368,13 +377,15 @@ const getPooledWebSocketRequestTarget = <TPayload, TChunk>(
   }
 
   const existing = websocketPool.get(request.poolKey)
-  if (existing && !existing.closed) {
+  if (existing && isReusablePooledWebSocketEntry(existing)) {
     consola.debug("websocket from pool")
     clearPooledWebSocketIdleState(existing)
     return { entry: existing, pooled: true }
   }
+  if (existing) removePooledWebSocketEntry(request.poolKey, existing)
 
   const entry = createPooledWebSocketEntry(request, options)
+  ensurePoolCleanupRegistered()
   websocketPool.set(request.poolKey, entry)
   return { entry, pooled: true }
 }
@@ -393,10 +404,13 @@ const createPooledWebSocketEntry = <TPayload, TChunk>(
   const entry: PooledWebSocketEntry = {
     id: randomUUID(),
     closed: false,
+    createdAt: Date.now(),
     idleMessageListener: null,
     idleTimer: null,
+    maxIdleConnections: normalizeMaxIdleConnections(options.maxIdleConnections),
     poolIdleTimeoutMs: options.poolIdleTimeoutMs,
     requestCount: 0,
+    servedRequestCount: 0,
     websocket: null,
     websocketPromise,
   }
@@ -429,6 +443,7 @@ const acquirePooledWebSocketEntry = (
   clearPooledWebSocketIdleState(entry)
   incrementPooledWebSocketActiveRequestCount(poolKey)
   entry.requestCount += 1
+  entry.servedRequestCount += 1
 
   let released = false
   return (reusable) => {
@@ -482,9 +497,20 @@ const schedulePooledWebSocketIdleClose = (
 ): void => {
   clearPooledWebSocketIdleState(entry)
   const websocket = entry.websocket
-  if (!websocket || websocket.readyState !== WebSocket.OPEN) {
+  if (
+    entry.maxIdleConnections === 0
+    || !websocket
+    || websocket.readyState !== WebSocket.OPEN
+    || !isReusablePooledWebSocketEntry(entry)
+  ) {
     removePooledWebSocketEntry(poolKey, entry)
     return
+  }
+
+  // Refresh Map order so the least recently used idle socket is evicted first.
+  if (websocketPool.get(poolKey) === entry) {
+    websocketPool.delete(poolKey)
+    websocketPool.set(poolKey, entry)
   }
 
   entry.idleMessageListener = () => {
@@ -496,7 +522,70 @@ const schedulePooledWebSocketIdleClose = (
     removePooledWebSocketEntry(poolKey, entry)
   }, entry.poolIdleTimeoutMs)
   unrefTimer(entry.idleTimer)
+
+  evictExcessIdleWebSockets(entry.maxIdleConnections)
 }
+
+const evictExcessIdleWebSockets = (maxIdleConnections: number): void => {
+  let idleCount = 0
+  for (const candidate of websocketPool.values()) {
+    if (!candidate.closed && candidate.requestCount === 0) {
+      idleCount += 1
+    }
+  }
+  if (idleCount <= maxIdleConnections) return
+
+  for (const [candidateKey, candidate] of websocketPool) {
+    if (idleCount <= maxIdleConnections) break
+    if (candidate.closed || candidate.requestCount > 0) continue
+    removePooledWebSocketEntry(candidateKey, candidate)
+    idleCount -= 1
+  }
+}
+
+const ensurePoolCleanupRegistered = (): void => {
+  if (poolCleanupRegistered) return
+  poolCleanupRegistered = true
+  registerProcessCleanup(closeAllPooledWebSockets)
+}
+
+export const closeAllPooledWebSockets = (): void => {
+  for (const [poolKey, entry] of Array.from(websocketPool.entries())) {
+    removePooledWebSocketEntry(poolKey, entry)
+  }
+}
+
+export const getResponsesWebSocketPoolDiagnostics = (): {
+  idleConnections: number
+  activeRequests: number
+  maxIdleConnections: number
+  totalPooledRequests: number
+} => {
+  let idleConnections = 0
+  let totalPooledRequests = 0
+  for (const entry of websocketPool.values()) {
+    if (entry.closed) continue
+    if (entry.requestCount === 0) {
+      idleConnections += 1
+    }
+    totalPooledRequests += entry.servedRequestCount
+  }
+
+  let activeRequests = 0
+  for (const count of websocketActiveRequests.values()) {
+    if (count > 0) activeRequests += count
+  }
+
+  return {
+    idleConnections,
+    activeRequests,
+    maxIdleConnections: DEFAULT_MAX_POOLED_IDLE_WEBSOCKETS,
+    totalPooledRequests,
+  }
+}
+
+const isReusablePooledWebSocketEntry = (entry: PooledWebSocketEntry): boolean =>
+  !entry.closed && Date.now() - entry.createdAt < MAX_POOLED_WEBSOCKET_AGE_MS
 
 const clearPooledWebSocketIdleState = (entry: PooledWebSocketEntry): void => {
   if (entry.idleTimer) {
@@ -528,6 +617,13 @@ const decrementPooledWebSocketActiveRequestCount = (poolKey: string): void => {
   }
 }
 
+const normalizeMaxIdleConnections = (value: number | undefined): number => {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return DEFAULT_MAX_POOLED_IDLE_WEBSOCKETS
+  }
+  return Math.max(0, Math.floor(value))
+}
+
 const removePooledWebSocketEntry = (
   poolKey: string,
   entry: PooledWebSocketEntry,
@@ -537,7 +633,8 @@ const removePooledWebSocketEntry = (
 
   entry.closed = true
   clearPooledWebSocketIdleState(entry)
-  entry.websocketPromise.then(closeWebSocket).catch(() => {})
+  if (entry.websocket) closeWebSocket(entry.websocket)
+  else entry.websocketPromise.then(closeWebSocket).catch(() => {})
 }
 
 const createWebSocketError = (
@@ -753,9 +850,9 @@ const normalizeWebSocketMessageData = async (
   data: unknown,
 ): Promise<string> => {
   if (typeof data === "string") return data
-  if (data instanceof ArrayBuffer) return new TextDecoder().decode(data)
+  if (data instanceof ArrayBuffer) return textDecoder.decode(data)
   if (ArrayBuffer.isView(data)) {
-    return new TextDecoder().decode(
+    return textDecoder.decode(
       new Uint8Array(
         data.buffer as ArrayBuffer,
         data.byteOffset,
@@ -780,17 +877,17 @@ const isTextReadable = (
 ): value is { text: () => Promise<string> } =>
   Boolean(
     value
-      && typeof value === "object"
-      && "text" in value
-      && typeof (value as { text?: unknown }).text === "function",
+    && typeof value === "object"
+    && "text" in value
+    && typeof (value as { text?: unknown }).text === "function",
   )
 
 const isSized = (value: unknown): value is { size: number } =>
   Boolean(
     value
-      && typeof value === "object"
-      && "size" in value
-      && typeof (value as { size?: unknown }).size === "number",
+    && typeof value === "object"
+    && "size" in value
+    && typeof (value as { size?: unknown }).size === "number",
   )
 
 const toAbortReason = (reason: unknown): Error => {

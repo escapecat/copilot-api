@@ -35,15 +35,20 @@
     },
     "useMessagesApi": true,
     "useResponsesApiWebSocket": true,
+    "useCopilotChatImageUploads": false,
+    "useCopilotResponsesImageUploads": false,
+    "responsesImageSoftLimit": 45,
     "codexMultiAgentV1": false,
     "noEncryptedOutputModels": [],
     "upstreamTransport": {
+      "codexCatalogTimeoutMs": 4000,
       "headersTimeoutMs": 300000,
       "streamInactivityTimeoutMs": 300000,
       "websocketOpenTimeoutMs": 30000,
       "websocketPoolIdleTimeoutMs": 270000,
       "websocketMaxBufferedBytes": 8388608,
-      "websocketMaxBufferedMessages": 1024
+      "websocketMaxBufferedMessages": 1024,
+      "zstdMaxOutputBytes": 67108864
     },
     "useResponsesApiWebSearch": true,
     "alphaSearchCodexPriority": true,
@@ -72,9 +77,15 @@
     旧 `codexModels` 名单会在启动或保存配置时迁移为 `agentsModels`。若同时存在两个字段，以 `agentsModels` 为准（包括空数组），旧字段会从磁盘配置中移除。
   - `baseUrl`：模型服务的基础地址，不要带具体接口路径。Anthropic provider 不要带 `/v1/messages`；OpenAI 兼容 provider 不要带 `/v1/chat/completions`；OpenAI Responses provider 不要带 `/v1/responses`。Google provider 可使用 `https://generativelanguage.googleapis.com`，或以 `/v1beta`、`/v1`、`/v1alpha` 结尾的基础地址；未指定版本时默认追加 `/v1beta`。
   - `modelsDevProviderId`：可选，通过自定义授权选择 models.dev provider 时写入。此时 `baseUrl` 为 models.dev 提供的 API URL（也可编辑），网关直接追加 `/messages`、`/chat/completions` 或 `/responses`。缓存目录中的模型级协议和 USD 价格元数据在可用时生效；仅当 `baseUrl` 与目录中的 provider API URL 一致时，才应用模型级 API URL 覆盖。显式配置的 `models.<id>.pricing` 优先。对于手动填写的非 Google provider，网关会复用地址末尾已有的 `/v1`，或在接口名之前补上 `/v1`。Google provider 使用原生 `/models/{model}:generateContent` 或 `:streamGenerateContent` 端点。
-  - `apiKey`：模型服务的 API Key。普通 provider 需要填写；使用 `azure-entra`，或通过 OAuth 登录的内置 `codex`、`xai` provider 不需要填写。
+  - `apiKey`：模型服务的 API Key。普通 provider 需要填写（除非 `apiKeys` 已提供至少一个有效 Key）；使用 `azure-entra`，或通过 OAuth 登录的内置 `codex`、`xai` provider 不需要填写。支持明文 Key 或 `env:VAR_NAME` 引用进程环境变量（格式无效或环境变量未设置/为空时会记录警告并跳过）。
+  - 普通 API Key provider 可用 `apiKeys` 按顺序列出多个上游 Key，同样支持 `env:VAR_NAME` 引用。同时配置 `apiKey` 和 `apiKeys` 时，按 `apiKey` 在前、`apiKeys` 依次在后的顺序合并，自动跳过空值并对解析后的重复 Key 去重。Azure Entra 和 OAuth provider 使用各自的访问令牌。遇到可重试上游错误（`429`/`402`、`401`/`403`、`5xx`、响应头超时或网络故障）时，网关会将失效 Key 放入冷却、切换到下一把健康 Key（单次请求最多尝试 3 次），并将活跃会话固定到最近成功的 Key（有效期 5 分钟）。
+  - 可选的 `apiKeyStrategy` 默认为 `"failover"`，按配置顺序选择 Key。设为 `"session-balanced"` 会按会话 ID 的哈希把不同会话分配给健康 Key。同一个根会话优先复用同一把 Key，无会话 ID 时按配置顺序选 Key。冷却和重试规则相同。
   - `authType`：可选，控制上游认证方式。普通 provider 支持 `x-api-key`、`x-goog-api-key`、`authorization` 和 `azure-entra`。Google provider 默认 `x-goog-api-key`；Anthropic provider 默认 `x-api-key`；OpenAI 兼容和 OpenAI Responses provider 默认 `authorization`。`authorization` 会发送 `Authorization: Bearer <apiKey>`。`azure-entra` 使用 Azure Identity 的 `DefaultAzureCredential` 和 `https://cognitiveservices.azure.com/.default` scope 获取并发送 Bearer token，不需要配置 `apiKey`。Azure OpenAI v1 endpoint 可配置为 `{ "type": "openai-compatible", "baseUrl": "https://<resource-name>.openai.azure.com/openai", "authType": "azure-entra" }`。本地可先执行 `az login`，在 Azure 中可使用托管身份，也可设置标准的 `AZURE_TENANT_ID`、`AZURE_CLIENT_ID` 和 `AZURE_CLIENT_SECRET` 环境变量。`oauth2` 仅用于内置 `codex` 和 `xai` provider，分别由 `auth login --provider codex` 和 `auth login --provider xai` 自动配置。
   - `accountId`：用于内置 `codex` 和 `xai` provider，记录当前选中的账号。CLI 或桌面端切换账号时自动更新。
+  - `accountStrategy`：用于 `providers.github-copilot`、`providers.codex` 和 `providers.xai` 下保存的 OAuth 账号。默认值 `"default"` 使用手动选中的账号。登录后，可在相应 provider 配置中加入 `"accountStrategy": "session-balanced"`。网关优先按根会话 ID 分配账号，其次使用会话亲和 ID。两者都没有时，继续使用手动选中的账号。GitHub Copilot 的启动参数和环境变量令牌仍优先。
+  - `accountStrategy` 和 `apiKeyStrategy` 都支持 `"client-key-balanced"`。使用同一个网关 API Key 的不同会话优先走同一个上游 OAuth 账号或 API Key。没有网关 Key 时按会话分配。
+  - 上游明确返回额度耗尽时，网关按重置时间或下一次重试时间冷却对应凭据。能确定限额作用于某个模型或档位时，冷却只在该范围内生效。新 OAuth 会话的选号和 API Key 池的选路会跳过冷却中的凭据，已有 OAuth 会话保留绑定。所有候选都在额度冷却时，网关返回带 `Retry-After` 的 `429`。额度冷却与会话绑定保存在同一个 SQLite 文件中。
+  - 会话均衡按 provider、网关 Key ID 和会话 ID 将账号绑定存入 SQLite。重启网关或添加账号后，已有会话继续使用原账号。原账号不可用时，可重新登录该账号或开启新会话。客户端提供根会话 ID 时，用量事件会在 `root_session_id` 中记录它。
   - `pricingCurrency`：可选，显式配置 token 单价的币种，例如 `USD` 或 `CNY`。快捷 provider 默认 DashScope、DeepSeek 为 `CNY`，Codex、xAI、Kimi、OpenCode Go、OpenRouter 为 `USD`。models.dev 目录价格始终按 USD 使用。费用按币种分别汇总，不做汇率换算。
   - `models`：可选，按模型 ID 配置的映射。每个键为请求中的模型名，值支持：
     - `temperature`：可选，当请求未指定时使用的默认温度。
@@ -95,7 +106,28 @@
 
 ### 模型映射与辅助请求
 
-- **modelMappings：** 把客户端发送的模型名替换为另一个模型名。适用于顶层 `POST /v1/messages`、`POST /v1/messages/count_tokens`、`POST /v1/responses`、`POST /v1/chat/completions`、`POST /v1/images/generations` 和 `POST /v1/images/edits` 请求，这些接口共用同一份 `sourceModel -> targetModel` 规则，模型名必须完全匹配。默认映射为 `codex-auto-review -> codex/codex-auto-review` 和 `gpt-reserve -> codex/gpt-reserve`；省略该字段、保留为 `{}` 或配置其他模型时，都会补齐缺少的默认映射。同名项以用户配置为准，启动和保存映射时会将合并结果写回 `config.json`。如需取消某条默认重写，可将其映射到自身，例如 `"gpt-reserve": "gpt-reserve"`。`source` 和 `target` 都必须是非空字符串。`target` 可以是普通模型 ID，也可以是 `provider/model` 形式的别名，例如 `dashscope/qwen3.6-plus`；重写发生在 provider alias 解析之前。这些映射不再按接口区分。`GET/POST /admin/config/model-mappings` 管理接口读写的也只有这个字段。
+- **modelMappings：** 把客户端发送的模型名替换为另一个模型名或有序回退列表。适用于顶层 `POST /v1/messages`、`POST /v1/messages/count_tokens`、`POST /v1/responses`、`POST /v1/chat/completions`、`POST /v1beta/models/{model}:generateContent`、`POST /v1beta/models/{model}:streamGenerateContent`、`POST /v1/images/generations`、`POST /v1/images/edits`、`POST /v1/videos/generations` 和 `POST /v1/alpha/search` 请求，这些接口共用同一份 `sourceModel -> target` 规则，模型名必须完全匹配。默认映射为 `codex-auto-review -> codex/codex-auto-review` 和 `gpt-reserve -> codex/gpt-reserve`；省略该字段、保留为 `{}` 或配置其他模型时，都会补齐缺少的默认映射。同名项以用户配置为准，启动和保存映射时会将合并结果写回 `config.json`。如需取消某条默认重写，可将其映射到自身，例如 `"gpt-reserve": "gpt-reserve"`。`source` 必须是非空字符串，`target` 可以是单个非空字符串，也可以是非空有序字符串数组（自动去重，仅剩 1 项时会折叠为字符串）。目标可以是普通模型 ID，也可以是 `provider/model` 形式的别名，例如 `dashscope/qwen3.6-plus`；重写发生在 provider alias 解析之前。这些映射不再按接口区分。`GET/POST /admin/config/model-mappings` 管理接口读写的也只有这个字段。
+
+  设置 `"listedModelMappings": ["team-fast"]` 后，如果目标模型可被发现，模型目录就会列出 `team-fast`。也可以在**模型映射**里勾选每条规则的**在模型列表显示**。所有映射别名默认隐藏，包括升级前已有的别名。请求该 ID 时仍按映射转发。目录中已有的同名模型沿用原有显示规则。
+
+  当目标配置为数组时，顶层生成接口（`POST /v1/messages`、`POST /v1/responses`、`POST /v1/chat/completions` 以及 `POST /v1beta/models/{model}:generateContent` / `:streamGenerateContent`）会读取该别名可选的 `modelMappingStrategies` 配置。默认策略 `"failover"` 按数组顺序选择候选。`"session-balanced"` 按会话 ID 的哈希把不同会话分配给健康目标，优先使用根会话 ID。无会话 ID 时按数组顺序选择。
+
+  可在桌面端或 Web Console 的高级配置 JSON 中设置，也可直接编辑 `config.json`。两个字段使用同一个模型别名。
+
+  ```json
+  {
+    "modelMappings": {
+      "gpt-5.4": ["codex/gpt-5.4", "dashscope/qwen3.6-plus"]
+    },
+    "modelMappingStrategies": {
+      "gpt-5.4": "session-balanced"
+    }
+  }
+  ```
+
+  两种策略均先按客户端 API Key 的 `allowedModels` 和额度过滤，将健康候选排在冷却候选之前，单次请求最多尝试 3 次。若候选在响应开始流式输出前遇到可重试错误（`429`/`402`、`401`/`403`、`5xx`、响应头超时、网络故障或早期 WebSocket 错误），网关会将其放入冷却并切换到下一个健康目标，同时将活跃会话固定到最近成功的目标（有效期 5 分钟）。单目标接口（`POST /v1/messages/count_tokens`、`POST /v1/images/*`、`POST /v1/videos/generations`、`POST /v1/alpha/search`）仅使用数组中的第一个目标，不做跨模型回退。
+
+  **响应头（`X-Upstream-Provider`、`X-Upstream-Model`）：** 顶层 `POST /v1/messages`、`POST /v1/responses`、`POST /v1/chat/completions` 以及 `POST /v1beta/models/{model}:generateContent` / `:streamGenerateContent` 响应会附带 `X-Upstream-Provider` 和 `X-Upstream-Model`，用于标明实际处理本次请求的上游 provider 与模型（已通过 CORS 暴露；非 ASCII 值会做 URL 编码）。provider 前缀路径（如 `/:provider/v1/*`）以及 `/v1/messages/count_tokens`、`/v1/images/*`、`/v1/videos/*`、`/v1/alpha/search` 不会附加这两个响应头。
 
   图片请求可映射客户端实际发送的模型，例如：
 
@@ -122,6 +154,10 @@
   - 动态默认值不写回配置。顶层请求仍会应用 `modelMappings`；默认将 `codex-auto-review` 转给 `codex/codex-auto-review`，`provider/model` 则转到指定服务。
   - provider 专属路径（例如 `/dashscope/v1/messages`）只使用显式配置的非空值，并保持当前服务，不应用 `modelMappings`；未配置时保留原模型。
 
+- **claudeSafeguardsModel**：客户端在任一 Messages 入口请求服务端工具审核时，可用此项指定审核模型。裸模型 ID 表示 GitHub Copilot。`provider/model` 表示显式指定其他服务商。省略此项时，使用映射及故障转移后实际处理主请求的服务商对应的 `smallModels` 值（GitHub Copilot 使用 `copilot` 键）。小模型 ID 始终属于当前服务商，可以包含厂商命名空间。显式保存空字符串会关闭网关审核。审核关闭或没有可用的小模型作为默认值时，网关返回 `unsupported`。审核模型会收到待审工具调用、权限信息、用户原话和历史证据片段。Anthropic 官方 Messages 端点仍由上游原生审核。
+
+  网关审核模型必须支持 JSON Schema 结构化输出。此要求同样适用于默认使用的 `smallModels` 和故障转移时的备用审核模型。若上游拒绝该格式且没有其他审核模型可用，相关工具调用的审核结果为 `unavailable`。
+
 ### 上下文与 Token 计数
 
 - **opencodeModelContextWindow：** OpenCode 模型目录（携带 OpenCode User-Agent 的 `GET /v1/models`）中 `limit.context` 和已有 `limit.input` 的 金额上限，默认 `400000`。两个字段分别在超过上限时截断，较小值保持不变，未提供的 input 上限不会补填。不修改 `limit.output`、上游实际限制或其他客户端的模型目录。正数会向下取整；缺失、无效、零或负数回退到默认值。归一化仅在读取时生效，不回写此配置值。
@@ -147,20 +183,30 @@
 
 - **useMessagesApi：** 当为 `true` 时，声明了 Copilot 原生 `/v1/messages` 端点的模型会使用 Messages API。如果所选模型未声明 Messages 端点或关闭了该配置，网关会在模型声明了 Responses 端点时使用 Responses，否则在模型支持时回退到 Chat Completions。设为 `false` 可跳过原生 Messages 路由。默认值为 `true`。
 
+- **`useCopilotChatImageUploads`** 默认为 `false`。在桌面端 **高级配置 → 请求设置** 中打开 **Copilot 图片附件上传** 后，不论请求大小，GitHub Copilot Chat Completions 都会尝试将最后一条用户消息中受支持的 Base64 图片（单图解码后不超过 15 MiB）上传到 GitHub，成功后以附件链接发送。支持 GitHub.com Copilot 节点（含 OpenCode OAuth 模式）及专用 `.ghe.com` 租户（`uploads.<tenant>.ghe.com`），需使用 GitHub OAuth token（`gho_*`）；旧版 GitHub App token（`ghu_*`）在重新登录前会自动回退内联图片，自定义上游和非 `.ghe.com` 自建企业域名仍使用内联图片。
+
+- **`useCopilotResponsesImageUploads`** 默认为 `false`。在桌面端 **高级配置 → 请求设置** 中打开 **Copilot Responses 图片附件上传** 后，GitHub Copilot Responses 请求会尝试将消息和工具输出（`function_call_output` / `custom_tool_call_output`）中受支持的 Base64 图片（单图解码后不超过 15 MiB）上传到 GitHub，并在后续轮次和 WebSocket 重连重放时复用缓存的附件链接。与 `useCopilotChatImageUploads` 共用相同的 GitHub OAuth token（`gho_*`）、节点支持、SQLite 附件缓存与内联回退规则。
+
+- **`responsesImageSoftLimit`** 正整数，默认为 `45`。GitHub Copilot Responses 普通请求的输入图片总数达到该值时，网关会在本地拦截，计入历史消息和工具输出中的图片。设为 `52` 时本地最多放行 51 张。以 `compaction_trigger` 结尾的请求除外，上游限制仍然生效。
+
 - **useResponsesApiWebSocket：** 当为 `true` 时，Copilot Responses 请求会对声明了 `ws:/responses` 的模型使用 WebSocket；仅声明 `/responses` 的模型使用 HTTP。内置 `codex` provider 的流式 Responses 请求只要启用了该配置就会使用 WebSocket，非流式 Codex 请求始终使用 HTTP。设为 `false` 后，Copilot 会在所选模型声明了 `/responses` 时使用 HTTP，Codex 的流式 Responses 请求也会改走 HTTP。Copilot 请求以 `compaction_trigger` 结尾、待发送的 WebSocket 消息超过 16 MiB、模型支持 HTTP 且全量请求体不超过 32 MiB 时，可在发送 WebSocket 消息前改走 HTTP。默认值为 `true`。如果代理、VPN 或网络会阻断或干扰 WebSocket 流量，请关闭该配置或切换网络。
 
-- **upstreamTransport：** 网关等待上游响应的时间限制，以及 WebSocket 缓冲区上限。Chat Completions、Responses 和 Messages 共用这些设置。数值必须为正整数，无效值、零或负数使用上面的默认值。
+- **upstreamTransport：** 网关等待上游响应的时间限制、WebSocket 缓冲区上限以及 zstd 解压大小上限。数值必须为正整数，无效值、零或负数使用上面的默认值。
 
   | 配置项 | 作用 |
   | --- | --- |
+  | `codexCatalogTimeoutMs` | 仅限网关获取 Codex 上游模型目录。超时后使用匹配的缓存或内置目录。建议低于客户端的 5000 毫秒超时，给返回结果留出时间。 |
   | `headersTimeoutMs` | 从建立连接到收到 HTTP 响应头的等待时间，不是整个生成过程的时限。 |
   | `streamInactivityTimeoutMs` | 两次收到数据之间最多等待多久。每收到一个 HTTP 数据块或 WebSocket 消息都会重新计时，持续有数据的长请求不会因此中断。 |
   | `websocketOpenTimeoutMs` | WebSocket 握手等待时间。 |
   | `websocketPoolIdleTimeoutMs` | 已完成请求、可复用的连接最多空闲多久。 |
   | `websocketMaxBufferedBytes` | 待处理 WebSocket 数据的字节数上限。 |
   | `websocketMaxBufferedMessages` | 待处理 WebSocket 消息数上限。 |
+  | `zstdMaxOutputBytes` | `Content-Encoding: zstd` 的 `/responses` 请求解压后的最大字节数（默认 `67108864`，即 64 MiB）；超出后返回 HTTP `400`。 |
 
   缓冲区超过任一上限时，会结束当前请求并关闭该连接，不会丢弃部分消息后继续使用。
+
+  Responses WebSocket 服务端会在连接建立 60 分钟后将其关闭，因此网关在连接池中的连接满 55 分钟后不再复用，下一个请求会建立新连接。
 
   升级后，`config.json` 中已保存的 `websocketPoolIdleTimeoutMs` 优先生效。旧配置中的 `60000` 可改为 `270000` 毫秒，将空闲超时设为 4 分 30 秒。
 
@@ -184,11 +230,15 @@
 
 **Provider 管理：** 桌面端“高级配置”前的“Provider 管理”标签页可启停已配置的 provider、编辑“Coding Agent 展示模型”名单，服务停止时也可使用；授权页也保留管理入口。CLI 命令为 `copilot-api provider enable <name>` 和 `copilot-api provider disable <name>`，支持 `--api-home`。`enabled` 控制所有客户端的 Provider 路由，`agentsModels` 按上述图片模型规则筛选 Codex、Claude Code、DeepSeek 和 OpenCode 的发现列表。停用保留凭据和模型配置；Copilot 继续使用独立授权方式。
 
+**添加自定义模型：** 在桌面端或 Web 控制台的 Provider 管理页面，打开“模型与策略”并选择“添加自定义模型”。DashScope、DeepSeek、Kimi、OpenRouter、xAI 及绑定 models.dev 的自定义 Provider 可填写不带网关前缀的上游模型 ID，并至少设置一项模型参数。支持自定义定价时也可选填价格。点击“添加到草稿”，再点击顶部“保存”。无需等待 models.dev 收录，只有已填写的字段会覆盖现有设置。若使用指定模型模式，还需勾选新模型才能向编程助手展示。
+
+在 **Provider 管理 → 自定义模型** 中可编辑或移除本地模型设置，只有价格覆盖的条目不在此列。编辑时可清空单项覆盖，已有 `extraBody` 内容不会回显，新键按顶层合并。移除会一并删除本地自定义价格，不影响上游模型。确认勾选状态后，点击顶部“保存”生效。
+
 ![Provider 管理界面](../../screenshots/provider-management.png)
 
 手动修改文件后，请重启服务，或调用 `/admin/config/reload` 使配置生效。桌面端使用“保存并应用”时会自动刷新，服务停止时保存则在下次启动生效。
 
-内置 GitHub Copilot 也支持统一管理：`providers["github-copilot"]` 只需配置 `enabled`，可选 `agentsModels`，无需 URL、API Key 或协议类型。旧配置没有这一项时默认启用，继续使用已有 GitHub 登录凭据。使用 `copilot-api provider disable github-copilot` / `copilot-api provider enable github-copilot`，或在 Providers 页面切换后保存并重启网关。禁用会跳过 Copilot 初始化，从所有客户端的模型列表移除其模型并拒绝 Copilot 请求，其他启用的 provider 可继续使用。
+内置 GitHub Copilot 也支持统一管理：`providers["github-copilot"]` 支持 `enabled`、`agentsModels` 和 `accountStrategy`，沿用内置的 URL 和认证方式。旧配置没有这一项时默认启用，继续使用已有 GitHub 登录凭据。使用 `copilot-api provider disable github-copilot` / `copilot-api provider enable github-copilot`，或在 Providers 页面切换后保存并重启网关。禁用会跳过 Copilot 初始化，从所有客户端的模型列表移除其模型并拒绝 Copilot 请求，其他启用的 provider 可继续使用。
 
 
 ### Codex 多 Agent 兼容性
@@ -200,6 +250,18 @@ V1 使用明文任务和消息参数，可改善不支持加密多 Agent 消息�
 应用网关配置后，刷新远程模型目录（如果使用本地 `model_catalog.json`，请重新生成），然后**新建 Codex 会话**。Codex 一旦确定会话的多 Agent 版本，后续刷新目录不会切换该版本。恢复旧会话时优先使用历史中记录的版本。此开关不会转换已有加密历史，也不能修复旧会话中已经保存的加密参数。
 
 Codex CLI 显式 feature 配置可能优先于已记录的会话版本和模型目录元数据。
+
+在 V1 中，如果主 Agent 和子 Agent 使用不同模型，建议将以下内容添加到 `AGENTS.md`，避免[恢复已关闭的子 Agent 时模型发生变化](https://github.com/openai/codex/issues/36433)。
+
+```markdown
+# Subagent Model Preservation
+
+- Keep completed subagents open if follow-up work is expected.
+- Use `send_input` to continue work with existing subagents.
+- Avoid `resume_agent` for closed subagents, as it may silently inherit the parent agent's model and reasoning effort.
+- If a subagent has been closed, use `spawn_agent` with its original model and reasoning effort explicitly specified.
+- Close subagents when no further work is expected.
+```
 
 ### 桌面端配置编辑器
 
@@ -230,11 +292,11 @@ Codex CLI 显式 feature 配置可能优先于已记录的会话版本和模型�
 }
 ```
 
-向 `/google/v1/messages` 发送 Anthropic Messages 请求，使用 `model: "gemini-3.8-flash"`；也可以向 `/v1/messages` 发送 `model: "google/gemini-3.8-flash"`。网关会转换文本、system、base64 图片/PDF、工具调用及结果、结构化输出、采样参数和 thinking 设置。普通响应和 SSE 都返回 Anthropic Messages 格式。Google 原生模型列表会转换为网关的模型发现格式，`/v1/responses` 也可复用现有 Messages 适配。Google provider 不提供 `/v1/chat/completions`；`count_tokens` 继续使用本地估算。
+向 `/google/v1/messages` 发送 Anthropic Messages 请求，使用 `model: "gemini-4-neon"`；也可以向 `/v1/messages` 发送 `model: "google/gemini-4-neon"`。网关会转换文本、system、base64 图片/PDF、工具调用及结果、结构化输出、采样参数和 thinking 设置。普通响应和 SSE 都返回 Anthropic Messages 格式。Google 原生模型列表会转换为网关的模型发现格式，`/v1/responses` 也可复用现有 Messages 适配。Google provider 不提供 `/v1/chat/completions`；`count_tokens` 继续使用本地估算。
 
-Google 思考签名保存在 Anthropic thinking block 的不透明 `signature` 中，包括关联文本或工具调用的仅签名 block。客户端在后续工具结果请求中需要保留这些 assistant 历史 block。用量统计包含缓存读取输入和思考输出 token。Anthropic `cache_control` 不会发往 Google；已有 Gemini 3.8 Flash 缓存可通过 `models.<id>.extraBody.cachedContent` 指定。Gemini 4 Argon 仅支持隐式缓存。Google 特有默认参数可放入 `extraBody.generationConfig`，请求转换得到的同名字段优先。
+Google 思考签名保存在 Anthropic thinking block 的不透明 `signature` 中，包括关联文本或工具调用的仅签名 block。客户端在后续工具结果请求中需要保留这些 assistant 历史 block。用量统计包含缓存读取输入和思考输出 token。Anthropic `cache_control` 不会发往 Google；Gemini 4 Neon 仅支持隐式缓存。对于支持显式缓存的模型，可通过 `models.<id>.extraBody.cachedContent` 指定已有缓存。Google 特有默认参数可放入 `extraBody.generationConfig`，请求转换得到的同名字段优先。
 
-适配维护范围为 Gemini 3.8 Flash 和 Gemini 4.0+ 文本模型。当前官方模型 ID 为 [`gemini-3.8-flash`](https://ai.google.dev/gemini-api/docs/models/gemini-3.8-flash) 和 [`gemini-4-argon`](https://ai.google.dev/gemini-api/docs/models/gemini-4-argon)。两者统一使用 `thinkingLevel: LOW / MEDIUM / HIGH`，不发送 `MINIMAL` 或原生 `thinkingBudget`。后续 Gemini 主版本、次版本沿用相同的等级转换；未识别的模型 ID 保留上游思考默认行为。
+示例使用 [`gemini-4-neon`](https://aistudio.google.com/docs/models/gemini-4-neon)，其思考设置使用 `thinkingLevel: LOW / MEDIUM / HIGH`，不发送 `MINIMAL` 或原生 `thinkingBudget`。后续 Gemini 主版本、次版本沿用相同的等级转换；未识别的模型 ID 保留上游思考默认行为。
 
 即使 Responses 客户端只传 `reasoning.effort`（适配为 `output_config.effort`），思考参数转换也会生效。优先级为显式 `thinking: disabled`、显式 Anthropic `thinking.budget_tokens`、effort。`disabled` 会隐藏思考摘要并选择 `LOW`，不会真正关闭模型推理。effort 的 `low`/`medium` 分别映射到 `LOW`/`MEDIUM`，`high`/`xhigh`/`max` 映射到 `HIGH`。
 
@@ -255,7 +317,8 @@ Anthropic 预算换算是网关策略：不超过 2,048 token 的预算映射到
         "name": "Claude Code",
         "enabled": true,
         "allowedModels": ["codex/*"],
-        "quota": { "period": "month", "amount": 10 }
+        "quota": { "period": "month", "amount": 10 },
+        "rateLimit": { "rpm": 60, "tpm": 100000, "maxConcurrency": 5 }
       }
     ]
   }
@@ -264,7 +327,8 @@ Anthropic 预算换算是网关策略：不超过 2,048 token 的预算映射到
 
 - 旧 `auth.apiKeys` 仅在新字段不存在时迁移一次，原字段留在 JSON 中；新字段存在后旧值完全不参与鉴权、CLI 或 Desktop 管理。清空新字段不会再次导入旧 Key。
 - `id` 用于关联历史用量与额度，改名和轮换 `key` 时保持不变。CLI 和 Desktop 自动创建 ID。过期时间使用 ISO 日期字符串。
-- 额度周期支持 `day`、`month` 和 `lifetime`；日/月周期按网关本地时区计算，界面显示下次重置时间。金额统一为美元，包含文本、原生 Alpha Search、图片和视频完成结果。人民币费用沿用 OpenCode 模型目录的固定汇率 6.7 CNY/USD。优先采用上游实际费用，其次采用配置或目录估价；Copilot AIU 和 xAI USD ticks 复用现有用量管线换算。金额受限的 Key 不能调用既无价格、也无已支持费用回报方式的模型。视频结果需使用创建任务的 Key 查询，重复查询不重复扣款。
+- 额度周期支持 `day`、`month` 和 `lifetime`；日/月周期按网关本地时区计算，界面显示下次重置时间。额度币种 `currency` 默认为 `USD`，同时内置支持 `CNY`、`EUR`、`JPY` 以及顶层 `exchangeRates` 中配置的任意自定义 3 位 ISO 币种（单位为每 1 USD 折合数，允许范围 `0.01`–`100000`；内置默认 `CNY: 6.7`、`EUR: 0.92`、`JPY: 150`），涵盖文本、原生 Alpha Search、图片和视频完成结果。`exchangeRates` 同步作用于 API Key 限额、Provider 定价和 OpenCode 模型目录；修改汇率仅影响后续请求与当前额度换算，不会回写历史 SQLite 记录。优先采用上游实际费用，其次采用配置或目录估价；Copilot AIU 和 xAI USD ticks 复用现有用量管线换算。金额受限的 Key 不能调用既无价格、也无已支持费用回报方式的模型。视频结果需使用创建任务的 Key 查询，重复查询不重复扣款。
+- 可选 `rateLimit` 为单个 API Key 提供纯内存速率限制（作用于推理类 `POST` 接口，排除 `count_tokens` 与只读 `GET` 接口，不依赖 SQLite）：支持 `rpm`（60 秒滑动窗口请求数）、`tpm`（60 秒滑动窗口总 Token 数，按实际用量结算）和 `maxConcurrency`（最大并发在途请求数，SSE 流式请求在流结束或断连后释放）。超限时返回 `429`，并附带 `Retry-After`、`X-RateLimit-Source: gateway` 及 `X-RateLimit-*` 响应头。
 - 请求结束后按实际用量立即累计，后续请求读取内存中的最新额度；额度耗尽返回 `429`。已放行的并发或长请求仍会结算，因此属于软额度。
 - 用量明细沿用 SQLite，额度累计每 5 秒保存，正常退出时再保存一次。重启补算已落库但尚未汇总的明细；清理历史明细不恢复额度。
 - 普通 Key 的 `/token-usage` 默认返回全部用量，包含未归属历史。开启 `auth.isolateApiKeyUsage: true` 后仅返回自己的记录，且不能查询订阅额度。Admin Key 可通过 `/admin/token-usage` 查询全部，或用 `api_key_id` 筛选；`__unattributed__` 对应旧历史和未认证请求。旧历史不会被强行分摊给某个 Key。

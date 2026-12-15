@@ -1,8 +1,9 @@
 import consola from "consola"
+import { withoutMessagesSafeguards } from "~/lib/http/messages-safeguards"
 import { events } from "fetch-event-stream"
 
-import type { CompactType } from "~/lib/http/compact"
-import type { SubagentMarker } from "~/lib/http/subagent"
+import type { CompactType } from "@copilot-api/runtime/http/compact"
+import type { SubagentMarker } from "@copilot-api/runtime/http/subagent"
 import type {
   AnthropicMessagesPayload,
   AnthropicResponse,
@@ -15,15 +16,18 @@ import {
   prepareForCompact,
   prepareInteractionHeaders,
   prepareMessageProxyHeaders,
-} from "~/lib/providers/api-config"
-import { getUpstreamTransportConfig } from "~/lib/config"
-import { logCopilotRateLimits } from "~/lib/providers/copilot-rate-limit"
+} from "@copilot-api/runtime/providers/api-config"
+import { getUpstreamTransportConfig } from "@copilot-api/runtime/config"
+import { logCopilotRateLimits } from "@copilot-api/runtime/providers/copilot-rate-limit"
 import { HTTPError } from "~/lib/http/error"
 import {
   requestContext,
   setPluginRequestActualModel,
 } from "~/lib/http/request-context"
-import { state } from "~/lib/state"
+import {
+  observeCopilotHttpQuota,
+  resolveCopilotRequestRuntime,
+} from "~/services/copilot/runtime"
 import { fetchUpstreamWithLifecycle } from "~/services/upstream-http"
 
 export type MessagesStream = ReturnType<typeof events>
@@ -32,7 +36,9 @@ export type CreateMessagesReturn = AnthropicResponse | MessagesStream
 const INTERLEAVED_THINKING_BETA = "interleaved-thinking-2025-05-14"
 const ADVANCED_TOOL_USE_BETA = "advanced-tool-use-2025-11-20"
 const EXTENDED_CACHE_TTL_BETA = "extended-cache-ttl-2025-04-11"
+const THINKING_DISPLAY_UPDATES_BETA = "thinking-display-updates-2026-08-18"
 const allowedAnthropicBetas = new Set([
+  THINKING_DISPLAY_UPDATES_BETA,
   INTERLEAVED_THINKING_BETA,
   "context-management-2025-06-27",
   ADVANCED_TOOL_USE_BETA,
@@ -42,6 +48,15 @@ const allowedAnthropicBetas = new Set([
   "per-turn-control-2026-07-01",
 ])
 
+const parseAnthropicBetas = (header: string) =>
+  header.split(",").map((item) => item.trim())
+
+export const hasThinkingDisplayUpdatesBeta = (header?: string): boolean =>
+  Boolean(
+    header
+    && parseAnthropicBetas(header).includes(THINKING_DISPLAY_UPDATES_BETA),
+  )
+
 export const buildAnthropicBetaHeader = (
   anthropicBetaHeader: string | undefined,
   thinking: AnthropicMessagesPayload["thinking"],
@@ -50,20 +65,10 @@ export const buildAnthropicBetaHeader = (
   const isAdaptiveThinking = thinking?.type === "adaptive"
 
   if (anthropicBetaHeader) {
-    const filteredBeta = anthropicBetaHeader
-      .split(",")
-      .map((item) => item.trim())
-      .filter((item) => item.length > 0)
-      .filter((item) => allowedAnthropicBetas.has(item))
-
-    // in vscode copilot extension, advanced-tool-use is enabled by default
-    // align header with vscode copilot extension
-    const uniqueFilteredBetas = [...filteredBeta]
-    if (uniqueFilteredBetas.length > 0) {
-      return uniqueFilteredBetas.join(",")
-    }
-
-    return undefined
+    const filtered = parseAnthropicBetas(anthropicBetaHeader).filter((item) =>
+      allowedAnthropicBetas.has(item),
+    )
+    return filtered.length > 0 ? filtered.join(",") : undefined
   }
 
   if (thinking?.budget_tokens && !isAdaptiveThinking) {
@@ -85,7 +90,8 @@ export const createMessages = async (
     compactType?: CompactType
   },
 ): Promise<CreateMessagesReturn> => {
-  if (!state.copilotToken) throw new Error("Copilot token not found")
+  const runtime = await resolveCopilotRequestRuntime()
+  if (!runtime.copilotToken) throw new Error("Copilot token not found")
 
   const enableVision = payload.messages.some((message) => {
     if (!Array.isArray(message.content)) return false
@@ -108,7 +114,7 @@ export const createMessages = async (
   }
 
   const headers: Record<string, string> = {
-    ...copilotHeaders(state, options.requestId, enableVision),
+    ...copilotHeaders(runtime, options.requestId, enableVision),
     "x-initiator": isInitiateRequest ? "user" : "agent",
   }
 
@@ -120,12 +126,6 @@ export const createMessages = async (
 
   prepareForCompact(headers, options.compactType)
 
-  if (requestContext.getStore()?.isClaudeCode && !isOpencodeOauthApp()) {
-    headers["anthropic-version"] =
-      options.anthropicVersionHeader ?? "2023-06-01"
-    prepareMessageProxyHeaders(headers, state)
-  }
-
   // align with vscode copilot extension anthropic-beta
   const anthropicBeta = buildAnthropicBetaHeader(
     anthropicBetaHeader,
@@ -136,16 +136,24 @@ export const createMessages = async (
     headers["anthropic-beta"] = anthropicBeta
   }
 
+  if (isOpencodeOauthApp()) {
+    headers["anthropic-version"] = "2023-06-01"
+  } else if (requestContext.getStore()?.isClaudeCode) {
+    headers["anthropic-version"] =
+      options.anthropicVersionHeader ?? "2023-06-01"
+    prepareMessageProxyHeaders(headers, runtime)
+  }
+
   consola.log(`<-- model: ${payload.model}`)
 
   const transportConfig = getUpstreamTransportConfig()
   setPluginRequestActualModel(payload.model)
   const response = await fetchUpstreamWithLifecycle(
-    `${copilotBaseUrl(state)}/v1/messages`,
+    `${copilotBaseUrl(runtime)}/v1/messages`,
     {
       method: "POST",
       headers,
-      body: JSON.stringify(payload),
+      body: JSON.stringify(withoutMessagesSafeguards(payload)),
     },
     {
       clientSignal: options.clientSignal,
@@ -157,6 +165,7 @@ export const createMessages = async (
   logCopilotRateLimits(response.headers)
 
   if (!response.ok) {
+    await observeCopilotHttpQuota(response, payload.model)
     consola.error("Failed to create messages", response)
     throw new HTTPError("Failed to create messages", response)
   }

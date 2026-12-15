@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto"
 import { networkInterfaces } from "node:os"
 
 import { getVSCodeDeviceId } from "~/lib/providers/deviceid"
-import { state } from "~/lib/state"
+import { state } from "@copilot-api/runtime/state"
 import { getVSCodeVersion } from "~/services/get-vscode-version"
 
 export const cacheVSCodeVersion = async () => {
@@ -59,7 +59,9 @@ let vsCodeSessionRefreshTimer: ReturnType<typeof setTimeout> | null = null
 
 const generateSessionId = () => {
   state.vsCodeSessionId = randomUUID() + Date.now().toString()
+  state.agentHostSessionId = randomUUID()
   consola.debug(`Generated VSCode session ID: ${state.vsCodeSessionId}`)
+  consola.debug(`Generated agent host session ID: ${state.agentHostSessionId}`)
 }
 
 export const stopVsCodeSessionRefreshLoop = () => {

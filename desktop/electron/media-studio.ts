@@ -9,11 +9,11 @@ import { pipeline } from 'node:stream/promises'
 import {
   translateXaiImageEditJson,
   translateXaiImageGeneration,
-} from '../../src/services/xai/images'
+} from '@copilot-api/core/xai-images'
 import {
   DEFAULT_IMAGE_MODELS,
   getDefaultImageModel,
-} from '../../src/lib/catalog/image-models'
+} from '@copilot-api/core/image-models'
 import {
   IMAGE_QUALITIES,
   IMAGE_SIZES,
@@ -29,7 +29,7 @@ import {
   type SaveMediaInput,
   type VideoCreationInput,
   type VideoCreationResult,
-} from '../src/types/media'
+} from '../shared/types/media'
 
 // Match the Codex CLI client identity on Desktop image requests.
 export const CODEX_CLI_VERSION = '0.166.0'

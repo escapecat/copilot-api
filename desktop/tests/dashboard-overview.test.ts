@@ -6,7 +6,7 @@ import { createTestDom } from './helpers/dom'
 
 import App from '../src/App'
 import { LanguageProvider, useLanguage } from '../src/contexts/LanguageContext'
-import type { LangPreference } from '../src/locales'
+import type { LangPreference } from '../shared/locales'
 import DashboardPage from '../src/pages/DashboardPage'
 import type {
   AppUpdateStatus,
@@ -19,7 +19,7 @@ import type {
   TokenUsagePeriod,
   TokenUsageSessionsPage,
   TokenUsageSummary,
-} from '../src/types/ipc'
+} from '../shared/types/ipc'
 
 const summary: TokenUsageSummary = {
   period: 'today',
@@ -408,6 +408,9 @@ describe('dashboard overview', () => {
     expect(providerCard.parentElement?.children[1]).toBe(providerCard)
     expect(modelsCard.parentElement?.firstElementChild).toBe(modelsCard)
     expect(providerCard.parentElement).not.toBe(modelsCard.parentElement)
+    const grid = modelsCard.parentElement?.parentElement
+    expect(grid?.classList.contains('flex-none')).toBe(true)
+    expect(grid?.classList.contains('md:flex-1')).toBe(true)
     expect(
       [...container.querySelectorAll('h3')].map((node) => node.textContent),
     ).not.toContain('Token usage')
@@ -488,11 +491,10 @@ describe('dashboard overview', () => {
 
     const providerCard = cardByTitle('Providers')
     expect(providerCard.textContent).not.toContain('dashscope')
-    expect(
-      [...providerCard.querySelectorAll('div')].some((node) =>
-        node.className.includes('h-[140px]'),
-      ),
-    ).toBe(true)
+    const list = providerCard.querySelector('[aria-label="Loading…"]')
+    expect(list?.className).toContain('max-h-[140px]')
+    expect(list?.className).toContain('min-h-[104px]')
+    expect(list?.className).toContain('md:[@media(height<650px)]:min-h-8')
     expect(
       [...(usageCard.parentElement?.children ?? [])].map(
         (node) => node.querySelector('h3')?.textContent,
@@ -683,7 +685,18 @@ describe('dashboard overview', () => {
       costs: [
         { currency: 'EUR', amount: 2.5, total_cost_nanos: 2_500_000_000 },
       ],
-      expected: [{ label: 'Cost (EUR)', value: 'EUR 2.500000' }],
+      expected: [{ label: 'Cost (EUR)', value: '€2.500000' }],
+    },
+    {
+      name: 'JPY and custom currency',
+      costs: [
+        { currency: 'JPY', amount: 300, total_cost_nanos: 300_000_000_000 },
+        { currency: 'GBP', amount: 1.5, total_cost_nanos: 1_500_000_000 },
+      ],
+      expected: [
+        { label: 'Cost (JPY)', value: 'JP¥300.000000' },
+        { label: 'Cost (GBP)', value: 'GBP 1.500000' },
+      ],
     },
     {
       name: 'no recorded costs',
@@ -720,6 +733,37 @@ describe('dashboard overview', () => {
 })
 
 describe('usage timing display', () => {
+  test.each([
+    [
+      'en',
+      'light',
+      'Token usage',
+      'Main request 5.00 s\nSafeguard review 3.00 s\nTotal 8.00 s',
+    ],
+    [
+      'zh',
+      'dark',
+      'Token 使用',
+      '主请求耗时 5.00 s\nSafeguard 审核耗时 3.00 s\n总耗时 8.00 s',
+    ],
+  ])('splits safeguard wait in %s (%s)', async (lang, theme, label, title) => {
+    window.localStorage.setItem('copilot-api-lang-pref', lang)
+    document.documentElement.classList.toggle('dark', theme === 'dark')
+    const events = createEventsPage(1)
+    events.items[0].duration_ms = 8000
+    events.items[0].safeguard_duration_ms = 3000
+    window.electronAPI.fetchTokenUsageEvents = mock(() =>
+      Promise.resolve(events),
+    )
+    await render()
+    await clickButton(label)
+    const trace = container.querySelector('td[title="trace-0"]')!
+    const cell = trace.closest('tr')!.querySelectorAll('td')[9]
+    expect(cell.textContent).toBe('5.00 s🛡 +3.00 s')
+    expect(cell.title).toBe(title)
+    expect(cell.querySelector('div')?.className).toContain('text-ink-faint')
+  })
+
   test('shows model timing before Total Tokens and only duration in request events', async () => {
     fetchUsageSummary.mockResolvedValue({
       ...summary,

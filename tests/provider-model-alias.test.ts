@@ -9,19 +9,19 @@ import {
 } from "bun:test"
 import { Hono } from "hono"
 
-import type { ResolvedProviderConfig } from "~/lib/config"
+import type { ResolvedProviderConfig } from "@copilot-api/runtime/config"
 import type {
   ChatCompletionsPayload,
   FilePart,
 } from "~/lib/types/chat-completions"
 
-import { installModelsDevCatalog } from "~/lib/catalog/models-dev-cache"
+import { installModelsDevCatalog } from "@copilot-api/runtime/catalog/models-dev-cache"
 import { createFallbackModel } from "~/lib/catalog/provider-model"
 import { RICH_TOOL_RESULT_MOVED_TEXT } from "~/routes/messages/completions-translation"
 
-import { modelsDevCatalogFixture } from "./fixtures/models-dev-catalog"
+import { modelsDevCatalogFixture } from "@copilot-api/runtime/testing/models-dev-catalog"
 
-const actualConfigModule = await import("~/lib/config")
+const actualConfigModule = await import("@copilot-api/runtime/config")
 const actualTokenUsageModule = await import("~/lib/token-usage")
 const actualTokenizerModule = await import("~/lib/catalog/tokenizer")
 
@@ -45,25 +45,24 @@ const noopTokenUsageRecorder = () => {}
 let restoreTokenUsageRecorder = () => {}
 let restoreTokenizer = () => {}
 
-await mock.module("~/lib/config", () => ({
+await mock.module("@copilot-api/runtime/config", () => ({
   ...actualConfigModule,
   getProviderConfig: (name: string) =>
     providerConfig && name === providerConfig.name ? providerConfig : null,
   getRawProviderConfig: (name: string) =>
     providerConfig && name === providerConfig.name ? providerConfig : null,
   resolveMappedModel: (model: string) => modelMappings[model] ?? model,
+  resolveMappedModelTargets: (model: string) => [modelMappings[model] ?? model],
 }))
 
 const { messageRoutes } = await import("~/routes/messages/route")
-const { providerMessageRoutes } = await import(
-  "~/routes/provider/messages/route"
-)
+const { providerMessageRoutes } =
+  await import("~/routes/provider/messages/route")
 const { responsesRoutes } = await import("~/routes/responses/route")
 const { messagesFlowHandlers } = await import("~/routes/messages/handler")
-const { state } = await import("~/lib/state")
-const { resolveCountTokensModel } = await import(
-  "~/routes/messages/count-tokens-handler"
-)
+const { state } = await import("@copilot-api/runtime/state")
+const { resolveCountTokensModel } =
+  await import("~/routes/messages/count-tokens-handler")
 
 const originalFetch = globalThis.fetch
 

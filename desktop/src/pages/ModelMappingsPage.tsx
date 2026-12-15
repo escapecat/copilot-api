@@ -1,10 +1,18 @@
 import { useEffect, useState } from 'react'
+import {
+  CheckboxSwitch,
+  formSelectBaseClass,
+} from '../components/ui/FormControls'
 import { useLanguage } from '../contexts/LanguageContext'
 import {
   createModelMappingRow,
   mergeModelMappingRows,
+  parseModelMappingTargets,
   type ModelMappingRow,
 } from '../lib/model-mappings-editor'
+
+const targetModelExample =
+  'deepseek/deepseek-flash, openrouter/deepseek/deepseek-v4.1-flash'
 
 interface ModelMappingsPageProps {
   rows: ModelMappingRow[]
@@ -68,10 +76,11 @@ export default function ModelMappingsPage({
   }, [active, disabled])
   const codexEnabled = enabledProviders.includes('codex')
   const copilotEnabled = enabledProviders.includes('github-copilot')
-  const changeRow = (id: string, field: 'source' | 'target', value: string) => {
-    onChange(
-      rows.map((row) => (row.id === id ? { ...row, [field]: value } : row)),
-    )
+  const changeRow = (
+    id: string,
+    update: Partial<Omit<ModelMappingRow, 'id'>>,
+  ) => {
+    onChange(rows.map((row) => (row.id === id ? { ...row, ...update } : row)))
   }
   return (
     <div>
@@ -166,8 +175,8 @@ export default function ModelMappingsPage({
             <input
               value={row.source}
               disabled={disabled}
-              onChange={(e) => changeRow(row.id, 'source', e.target.value)}
-              placeholder="gpt-5.5"
+              onChange={(e) => changeRow(row.id, { source: e.target.value })}
+              placeholder="deepseek-flash"
               className="w-full min-w-0 rounded-lg border border-line bg-canvas px-2.5 py-1.5 text-[13px] text-ink transition-colors focus:border-blue-400 focus:outline-none focus:ring-2 focus:ring-blue-500/15 disabled:opacity-50"
             />
           </label>
@@ -195,8 +204,9 @@ export default function ModelMappingsPage({
             <input
               value={row.target}
               disabled={disabled}
-              onChange={(e) => changeRow(row.id, 'target', e.target.value)}
-              placeholder="codex/gpt-5.5"
+              onChange={(e) => changeRow(row.id, { target: e.target.value })}
+              placeholder={targetModelExample}
+              title={row.target ? undefined : targetModelExample}
               className="w-full min-w-0 rounded-lg border border-line bg-canvas px-2.5 py-1.5 text-[13px] text-ink transition-colors focus:border-blue-400 focus:outline-none focus:ring-2 focus:ring-blue-500/15 disabled:opacity-50"
             />
           </label>
@@ -208,6 +218,43 @@ export default function ModelMappingsPage({
           >
             {t('advancedConfig.remove')}
           </button>
+          <div className="col-span-full flex flex-wrap items-center gap-x-6 gap-y-2 pt-0.5 text-[12px] text-ink-soft">
+            <label className="inline-flex cursor-pointer items-center gap-2.5">
+              {t('advancedConfig.listMapping')}
+              <CheckboxSwitch
+                checked={row.listed ?? false}
+                disabled={disabled}
+                onChange={(listed) => changeRow(row.id, { listed })}
+              />
+            </label>
+            {parseModelMappingTargets(row.target).length > 1 && (
+              <label className="inline-flex min-w-0 items-center gap-2">
+                <span className="shrink-0">
+                  {t('advancedConfig.targetStrategy')}
+                </span>
+                <select
+                  className={`${formSelectBaseClass} h-6 max-w-40 px-2`}
+                  value={row.strategy ?? 'failover'}
+                  disabled={disabled}
+                  onChange={(event) =>
+                    changeRow(row.id, {
+                      strategy:
+                        event.target.value === 'session-balanced' ?
+                          'session-balanced'
+                        : undefined,
+                    })
+                  }
+                >
+                  <option value="failover">
+                    {t('routingStrategy.failover')}
+                  </option>
+                  <option value="session-balanced">
+                    {t('routingStrategy.sessionBalanced')}
+                  </option>
+                </select>
+              </label>
+            )}
+          </div>
         </div>
       ))}
       <p className="bg-sunken px-4 py-3 text-[11px] leading-relaxed text-ink-soft">

@@ -3,12 +3,12 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-import { PATHS } from '../../src/lib/storage/paths'
+import { PATHS } from '@copilot-api/runtime/storage/paths'
 import {
   defaultConfig,
   invalidateConfigCache,
   writeConfigToDisk,
-} from '../../src/lib/config/config-store'
+} from '@copilot-api/runtime/config/config-store'
 import {
   createAppConfigEditor,
   configEditorReply,
@@ -26,11 +26,11 @@ import {
   serializeConfig,
   setConfigValue,
   validateConfigContent,
-} from '../src/lib/config-editor'
+} from '@copilot-api/core/config-editor'
 import {
   ConfigEditorError,
   unwrapConfigEditorReply,
-} from '../src/lib/config-editor-errors'
+} from '@copilot-api/core/config-editor-errors'
 
 const originalPath = PATHS.CONFIG_PATH
 let directory: string
@@ -99,6 +99,15 @@ describe('desktop configuration document', () => {
     expect(() =>
       validateConfigContent('{"tokenUsageRetentionDays":1.5}'),
     ).toThrow('tokenUsageRetentionDays')
+
+    expect(
+      validateConfigContent(
+        '{"upstreamTransport":{"zstdMaxOutputBytes":1048576}}',
+      ).upstreamTransport,
+    ).toEqual({ zstdMaxOutputBytes: 1048576 })
+    expect(() =>
+      validateConfigContent('{"upstreamTransport":{"zstdMaxOutputBytes":0}}'),
+    ).toThrow('zstdMaxOutputBytes')
   })
 
   test('preserves tolerated legacy values only when unchanged from the current disk revision', () => {

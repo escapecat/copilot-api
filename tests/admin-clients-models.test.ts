@@ -3,9 +3,12 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 
-import { invalidateConfigCache, reloadConfig } from "~/lib/config"
-import { state } from "~/lib/state"
-import { PATHS } from "~/lib/storage/paths"
+import {
+  invalidateConfigCache,
+  reloadConfig,
+} from "@copilot-api/runtime/config"
+import { state } from "@copilot-api/runtime/state"
+import { PATHS } from "@copilot-api/runtime/storage/paths"
 import {
   createSanitizedClientModelsRequest,
   extractAdminClientModels,
@@ -394,5 +397,99 @@ describe("GET /admin/clients/models", () => {
       "0.166.0&evil=1",
     )
     expect(invalidVersionReq.url).toBe("http://localhost/v1/models")
+  })
+
+  test("exposes custom mapped models for Claude and Codex clients and enforces apiKeyId allowedModels", async () => {
+    const { state } = await import("@copilot-api/runtime/state")
+    const originalModels = state.models
+    state.models = {
+      object: "list",
+      data: [
+        {
+          id: "claude-sonnet-4.6",
+          name: "Claude Sonnet 4.6",
+          object: "model",
+          vendor: "anthropic",
+          version: "test",
+          preview: false,
+          model_picker_enabled: true,
+          supported_endpoints: ["/v1/messages"],
+          capabilities: {
+            family: "claude",
+            object: "model_capabilities",
+            tokenizer: "o200k_base",
+            type: "chat",
+            limits: {
+              max_context_window_tokens: 200_000,
+              max_prompt_tokens: 200_000,
+              max_output_tokens: 32_000,
+            },
+            supports: {
+              reasoning_effort: ["low", "high"],
+              vision: true,
+            },
+          },
+        },
+      ],
+    }
+    writeConfig({
+      auth: {
+        adminApiKey: "admin-secret",
+        apiKeyConfigs: [
+          {
+            id: "sonnet-only",
+            name: "Sonnet Only",
+            key: "sk-sonnet",
+            enabled: true,
+            allowedModels: ["github-copilot/claude-sonnet-4.6"],
+          },
+        ],
+      },
+      modelMappings: {
+        "team-sonnet": "claude-sonnet-4.6",
+        "team-missing": "unknown/model",
+      },
+      listedModelMappings: ["team-sonnet", "team-missing"],
+    })
+    try {
+      const app = createServer()
+
+      const claudeRes = await app.request(
+        "/admin/clients/models?client=claude&apiKeyId=sonnet-only",
+        { headers: { "x-api-key": "admin-secret" } },
+      )
+      expect(claudeRes.status).toBe(200)
+      const claudeModels = (await claudeRes.json()) as Array<{
+        id: string
+        name: string
+      }>
+      expect(claudeModels).toEqual([
+        {
+          id: "claude-sonnet-4-6[1m]",
+          name: "Claude Sonnet 4.6 (github-copilot)",
+        },
+        { id: "my-claude-team-sonnet[1m]", name: "team-sonnet" },
+      ])
+
+      const codexRes = await app.request(
+        "/admin/clients/models?client=codex&apiKeyId=sonnet-only",
+        { headers: { "x-api-key": "admin-secret" } },
+      )
+      expect(codexRes.status).toBe(200)
+      const codexModels = (await codexRes.json()) as Array<{
+        id: string
+        name: string
+        reasoningEfforts?: Array<string>
+      }>
+      const mappedCodex = codexModels.find((m) => m.id === "team-sonnet")
+      expect(mappedCodex).toEqual({
+        id: "team-sonnet",
+        name: "team-sonnet",
+        reasoningEfforts: ["low", "high", "ultra"],
+      })
+      expect(codexModels.some((m) => m.id === "team-missing")).toBe(false)
+    } finally {
+      state.models = originalModels
+    }
   })
 })

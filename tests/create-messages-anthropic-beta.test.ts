@@ -2,11 +2,26 @@ import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
 
 import type { AnthropicMessagesPayload } from "~/lib/types/anthropic"
 
-import { state } from "~/lib/state"
+import { state } from "@copilot-api/runtime/state"
 import {
   buildAnthropicBetaHeader,
   createMessages,
 } from "~/services/copilot/create-messages"
+
+test("only forwards the exact thinking updates beta when supplied", () => {
+  const beta = "thinking-display-updates-2026-08-18"
+  const thinking = { type: "adaptive", display: "updates" } as const
+  expect(
+    buildAnthropicBetaHeader(
+      `unknown, ${beta} ,${beta}-other`,
+      thinking,
+      "claude-sonnet-5",
+    ),
+  ).toBe(beta)
+  expect(
+    buildAnthropicBetaHeader(undefined, thinking, "claude-sonnet-5"),
+  ).toBeUndefined()
+})
 
 test("forwards the extended-cache-ttl beta requested by the client", () => {
   const header = buildAnthropicBetaHeader(
@@ -104,6 +119,30 @@ describe("Copilot Messages prompt cache forwarding", () => {
   afterEach(() => {
     globalThis.fetch = originalFetch
     state.copilotToken = originalCopilotToken
+  })
+
+  test("omits the unsupported tool review field while retaining other betas", async () => {
+    const payload: AnthropicMessagesPayload = {
+      model: "claude-sonnet-5",
+      max_tokens: 16,
+      messages: [{ role: "user", content: "hello" }],
+      safeguards: [
+        { type: "dangerous_tool_use" },
+        { type: "future_safeguard" },
+        { type: "dangerous_tool_use" },
+      ],
+    }
+    await createMessages(
+      payload,
+      "dangerous-tool-use-2026-09-03,extended-cache-ttl-2025-04-11",
+      { requestId: "request-review-test" },
+    )
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const [, init] = fetchMock.mock.calls[0]
+    expect(init?.body).not.toContain("safeguards")
+    expect(new Headers(init?.headers).get("anthropic-beta")).toBe(
+      "extended-cache-ttl-2025-04-11",
+    )
   })
 
   test("forwards the cache beta and one-hour cache control blocks upstream", async () => {

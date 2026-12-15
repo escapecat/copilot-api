@@ -1,13 +1,19 @@
-import { GITHUB_COPILOT_PROVIDER } from '../../src/lib/providers/github-copilot-provider'
+import { loadCachedModelsDevCatalog } from '@copilot-api/runtime/catalog/models-dev-cache'
+import { GITHUB_COPILOT_PROVIDER } from '@copilot-api/runtime/providers/github-copilot-provider'
 import {
   getProviderManagementConfig,
   type ProviderManagementConfig,
-} from '../../src/lib/config/provider-management'
+} from '@copilot-api/runtime/config/provider-management'
 import { readToken } from './auth'
 
 export async function getDesktopProviderManagementConfig(
-  config: ProviderManagementConfig = getProviderManagementConfig(),
+  config?: ProviderManagementConfig,
 ): Promise<ProviderManagementConfig> {
+  if (!config) {
+    await loadCachedModelsDevCatalog()
+    config = getProviderManagementConfig()
+  }
+
   // List saved providers without making availability depend on a network check.
   if (await readToken()) return config
 

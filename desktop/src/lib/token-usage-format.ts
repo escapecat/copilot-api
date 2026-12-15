@@ -1,4 +1,4 @@
-import type { TokenUsageTotals } from '../types/ipc'
+import type { TokenUsageTotals } from '../../shared/types/ipc'
 
 const COST_NANOS_PER_UNIT = 1_000_000_000
 
@@ -28,6 +28,8 @@ export function formatCostAmount(currency: string, amount: number): string {
   const symbol =
     normalizedCurrency === 'USD' ? '$'
     : normalizedCurrency === 'CNY' ? '¥'
+    : normalizedCurrency === 'EUR' ? '€'
+    : normalizedCurrency === 'JPY' ? 'JP¥'
     : ''
   return symbol ?
       `${symbol}${amount.toFixed(6)}`

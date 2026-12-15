@@ -1,0 +1,517 @@
+import consola from "consola"
+import { createHash } from "node:crypto"
+
+import {
+  getCopilotBaseUrlOverride,
+  githubCopilotChatAttachmentHeaders,
+} from "@copilot-api/runtime/providers/api-config"
+import type { State } from "@copilot-api/runtime/state"
+import { getRequestOAuthSessionAccount } from "~/lib/auth/oauth-session-account"
+import {
+  getUsageWorker,
+  isTokenUsageStorageEnabled,
+  registerUsageStoreResetHook,
+} from "~/lib/token-usage/runtime"
+import type { CopilotChatAttachment } from "~/lib/token-usage/worker-client"
+import type { ChatCompletionsPayload } from "~/lib/types/chat-completions"
+import type {
+  ResponseInputImage,
+  ResponsesPayload,
+} from "~/lib/types/responses"
+
+const GITHUB_ATTACHMENT_UPLOAD_URL =
+  "https://uploads.github.com/copilot/chat/attachments"
+const GITHUB_UPLOAD_HOST = "uploads.github.com"
+// Decoded size whose base64 plus upload metadata stays within the 20 MiB limit.
+const MAX_UPLOAD_IMAGE_BYTES = 15 * 1024 * 1024 - 4 * 1024
+const MAX_CONCURRENT_UPLOADS = 3
+const UPLOAD_AUTH_BACKOFF_MS = 5 * 60 * 1000
+const LOGGED_ERROR_CHARS = 200
+const BACKOFF_STATUSES = new Set([401, 403, 404])
+const REJECTED_ATTACHMENT_ERROR_PATTERN =
+  /vision_attachment_not_accessible|failed to inline attachments/iu
+
+interface ParsedInlineImage {
+  hash: string
+  mediaType: string
+  bytes: Buffer<ArrayBuffer>
+}
+
+interface InlineImage extends ParsedInlineImage {
+  applyUrls: Array<(url: string) => void>
+}
+
+interface AttachmentUpload {
+  accountKey: string
+  backoffKey: string
+  githubToken: string
+  uploadUrl: string
+  timeoutMs: number
+}
+
+export interface PrepareAttachmentOptions {
+  baseUrl: string
+  runtime: State
+  timeoutMs: number
+  clientSignal?: AbortSignal
+}
+
+export interface PreparedCopilotAttachments {
+  accountKey: string
+  attachments: Array<CopilotChatAttachment>
+}
+
+interface PreparedChatAttachments extends PreparedCopilotAttachments {
+  body: string
+}
+
+export interface PreparedResponsesAttachments extends PreparedCopilotAttachments {
+  payload: ResponsesPayload
+}
+
+const pendingUploads = new Map<string, Promise<string | null>>()
+const uploadBackoffUntil = new Map<string, number>()
+const warnedIntegrationTokens = new Set<string>()
+
+registerUsageStoreResetHook(() => {
+  uploadBackoffUntil.clear()
+  warnedIntegrationTokens.clear()
+})
+
+export async function prepareCopilotChatAttachments(
+  payload: ChatCompletionsPayload,
+  options: PrepareAttachmentOptions,
+): Promise<PreparedChatAttachments | undefined> {
+  const prepared = await prepareCopilotAttachments(
+    options,
+    () => copyLatestUserImages(payload),
+    "Chat Completions",
+  )
+  if (!prepared) return undefined
+  return {
+    body: JSON.stringify(prepared.outgoing),
+    accountKey: prepared.accountKey,
+    attachments: prepared.attachments,
+  }
+}
+
+export async function prepareCopilotResponsesAttachments(
+  payload: ResponsesPayload,
+  options: PrepareAttachmentOptions,
+): Promise<PreparedResponsesAttachments | undefined> {
+  const prepared = await prepareCopilotAttachments(
+    options,
+    () => copyResponsesImages(payload),
+    "Responses",
+  )
+  if (!prepared) return undefined
+  return {
+    payload: prepared.outgoing,
+    accountKey: prepared.accountKey,
+    attachments: prepared.attachments,
+  }
+}
+
+async function prepareCopilotAttachments<T>(
+  options: PrepareAttachmentOptions,
+  extract: () => { outgoing: T; images: Array<InlineImage> },
+  label: string,
+): Promise<(PreparedCopilotAttachments & { outgoing: T }) | undefined> {
+  const { githubToken } = options.runtime
+  const uploadUrl = resolveAttachmentUploadUrl(options.baseUrl)
+  if (!githubToken || !uploadUrl || !isTokenUsageStorageEnabled()) return
+
+  const tokenHash = sha256(githubToken)
+  if (githubToken.startsWith("ghu_")) {
+    if (!warnedIntegrationTokens.has(tokenHash)) {
+      warnedIntegrationTokens.add(tokenHash)
+      consola.warn(
+        "Skipping Copilot chat image uploads: the current GitHub token is a legacy GitHub App token (ghu_*). Re-authenticate with GitHub to obtain an OAuth token (gho_*) for attachment uploads.",
+      )
+    }
+    return
+  }
+
+  const { outgoing, images } = extract()
+  if (!images.length) return
+
+  try {
+    options.clientSignal?.throwIfAborted()
+    const accountId = await getRequestOAuthSessionAccount("github-copilot")
+    const uploadHost = new URL(uploadUrl).hostname
+    const baseAccountKey =
+      accountId ? `account:${accountId}` : `credential:${tokenHash}`
+    const accountKey =
+      uploadHost === GITHUB_UPLOAD_HOST ? baseAccountKey : (
+        `${uploadHost}:${baseAccountKey}`
+      )
+    const backoffKey = `${uploadHost}:${tokenHash}`
+    const worker = getUsageWorker()
+    const rows = await worker.execute(
+      "readCopilotChatAttachments",
+      accountKey,
+      images.map(({ hash }) => hash),
+    )
+    const known = new Map(rows.map(({ hash, url }) => [hash, url]))
+    const attachments = new Map<string, string>()
+    for (const image of images) {
+      const url = known.get(image.hash)
+      if (url) useAttachment(image, url, attachments)
+    }
+
+    const pending = images.filter(({ hash }) => !attachments.has(hash))
+    if (pending.length && !isUploadBackedOff(backoffKey)) {
+      const upload = {
+        accountKey,
+        backoffKey,
+        githubToken,
+        uploadUrl,
+        timeoutMs: options.timeoutMs,
+      }
+      for (let i = 0; i < pending.length; i += MAX_CONCURRENT_UPLOADS) {
+        options.clientSignal?.throwIfAborted()
+        if (isUploadBackedOff(backoffKey)) break
+        const batch = pending.slice(i, i + MAX_CONCURRENT_UPLOADS)
+        const urls = await waitWithSignal(
+          Promise.all(
+            batch.map((image) => getOrUploadAttachment(image, upload)),
+          ),
+          options.clientSignal,
+        )
+        options.clientSignal?.throwIfAborted()
+        for (const [index, url] of urls.entries()) {
+          if (url) useAttachment(batch[index], url, attachments)
+        }
+      }
+    }
+    if (!attachments.size) return
+    return {
+      outgoing,
+      accountKey,
+      attachments: Array.from(attachments, ([hash, url]) => ({ hash, url })),
+    }
+  } catch {
+    options.clientSignal?.throwIfAborted()
+    consola.debug(`Could not prepare Copilot ${label} attachments`)
+  }
+}
+
+function resolveAttachmentUploadUrl(baseUrl: string): string | undefined {
+  if (getCopilotBaseUrlOverride()) return undefined
+  const upstream = URL.parse(baseUrl)
+  if (
+    !upstream
+    || upstream.protocol !== "https:"
+    || upstream.port
+    || (upstream.pathname !== "/" && upstream.pathname !== "")
+  )
+    return undefined
+  const host = upstream.hostname.toLowerCase()
+  if (
+    /^api\.(?:(?:individual|business|enterprise)\.)?githubcopilot\.com$/u.test(
+      host,
+    )
+  ) {
+    return GITHUB_ATTACHMENT_UPLOAD_URL
+  }
+  const gheMatch =
+    /^copilot-api\.([a-z0-9-]+(?:\.[a-z0-9-]+)*\.ghe\.com)$/u.exec(host)
+  if (gheMatch) {
+    return `https://uploads.${gheMatch[1]}/copilot/chat/attachments`
+  }
+  return undefined
+}
+
+function isUploadBackedOff(accountKey: string): boolean {
+  const until = uploadBackoffUntil.get(accountKey)
+  if (until === undefined) return false
+  if (until > Date.now()) return true
+  uploadBackoffUntil.delete(accountKey)
+  return false
+}
+
+function waitWithSignal<T>(
+  promise: Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (!signal) return promise
+  signal.throwIfAborted()
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new Error("Aborted"))
+    signal.addEventListener("abort", onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort)
+        resolve(value)
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort)
+        reject(error instanceof Error ? error : new Error(String(error)))
+      },
+    )
+  })
+}
+
+function parseInlineBase64Image(url: string): ParsedInlineImage | undefined {
+  const header = /^data:(image\/(?:png|jpe?g|gif|webp));base64,/iu.exec(url)
+  if (!header) return undefined
+  const data = url.slice(header[0].length)
+  if (data.length % 4 === 1 || !/^[A-Za-z0-9+/_-]+={0,2}$/u.test(data))
+    return undefined
+  const bytes = Buffer.from(data, "base64")
+  if (!bytes.length || bytes.length > MAX_UPLOAD_IMAGE_BYTES) return undefined
+  const mediaType = header[1].toLowerCase()
+  return {
+    hash: sha256(bytes),
+    mediaType: mediaType === "image/jpg" ? "image/jpeg" : mediaType,
+    bytes,
+  }
+}
+
+function addInlineImage(
+  images: Map<string, InlineImage>,
+  parsed: ParsedInlineImage,
+  applyUrl: (url: string) => void,
+): void {
+  const existing = images.get(parsed.hash)
+  if (existing) {
+    existing.applyUrls.push(applyUrl)
+    return
+  }
+  images.set(parsed.hash, { ...parsed, applyUrls: [applyUrl] })
+}
+
+function copyLatestUserImages(payload: ChatCompletionsPayload) {
+  const images = new Map<string, InlineImage>()
+  const index = payload.messages.findLastIndex(({ role }) => role === "user")
+  const message = payload.messages[index]
+  if (!Array.isArray(message?.content)) return { outgoing: payload, images: [] }
+
+  const content = message.content.map((part) => {
+    if (part?.type !== "image_url" || typeof part.image_url?.url !== "string")
+      return part
+    const parsed = parseInlineBase64Image(part.image_url.url)
+    if (!parsed) return part
+
+    const imageUrl = { ...part.image_url }
+    addInlineImage(images, parsed, (url) => {
+      imageUrl.url = url
+      imageUrl.media_type = parsed.mediaType
+    })
+    return { ...part, image_url: imageUrl }
+  })
+  const messages = payload.messages.with(index, { ...message, content })
+  return { outgoing: { ...payload, messages }, images: [...images.values()] }
+}
+
+function copyResponsesImages(payload: ResponsesPayload): {
+  outgoing: ResponsesPayload
+  images: Array<InlineImage>
+} {
+  if (!Array.isArray(payload.input)) return { outgoing: payload, images: [] }
+
+  const images = new Map<string, InlineImage>()
+  let changed = false
+  const input = payload.input.map((item) => {
+    if (!item || typeof item !== "object") return item
+    if (
+      "role" in item
+      && typeof item.role === "string"
+      && "content" in item
+      && Array.isArray(item.content)
+    ) {
+      const content = copyResponsesContentImages(item.content, images)
+      if (content === item.content) return item
+      changed = true
+      return { ...item, content }
+    }
+    if (
+      "type" in item
+      && (item.type === "function_call_output"
+        || item.type === "custom_tool_call_output")
+      && Array.isArray(item.output)
+    ) {
+      const output = copyResponsesContentImages(item.output, images)
+      if (output === item.output) return item
+      changed = true
+      return { ...item, output }
+    }
+    return item
+  })
+  return {
+    outgoing: changed ? { ...payload, input } : payload,
+    images: [...images.values()],
+  }
+}
+
+function copyResponsesContentImages(
+  content: Array<unknown>,
+  images: Map<string, InlineImage>,
+): Array<unknown> {
+  let changed = false
+  const next = content.map((part) => {
+    if (!isResponsesInlineImagePart(part)) return part
+    const parsed = parseInlineBase64Image(part.image_url)
+    if (!parsed) return part
+
+    const copy: ResponseInputImage = { ...part }
+    addInlineImage(images, parsed, (url) => {
+      copy.image_url = url
+    })
+    changed = true
+    return copy
+  })
+  return changed ? next : content
+}
+
+function isResponsesInlineImagePart(
+  part: unknown,
+): part is ResponseInputImage & { image_url: string } {
+  if (typeof part !== "object" || part === null) return false
+  const candidate = part as Partial<ResponseInputImage>
+  return (
+    candidate.type === "input_image"
+    && typeof candidate.image_url === "string"
+    && !candidate.file_id
+  )
+}
+
+function sha256(input: string | Uint8Array): string {
+  return createHash("sha256").update(input).digest("hex")
+}
+
+function useAttachment(
+  image: InlineImage,
+  url: string,
+  attachments: Map<string, string>,
+): void {
+  for (const applyUrl of image.applyUrls) {
+    applyUrl(url)
+  }
+  attachments.set(image.hash, url)
+}
+
+function getOrUploadAttachment(
+  image: InlineImage,
+  upload: AttachmentUpload,
+): Promise<string | null> {
+  const key = `${upload.accountKey}:${image.hash}`
+  const existing = pendingUploads.get(key)
+  if (existing) return existing
+  const pending = uploadAttachment(image, upload).finally(() =>
+    pendingUploads.delete(key),
+  )
+  pendingUploads.set(key, pending)
+  return pending
+}
+
+async function uploadAttachment(
+  image: InlineImage,
+  upload: AttachmentUpload,
+): Promise<string | null> {
+  const worker = getUsageWorker()
+  const [existing] = await worker.execute(
+    "readCopilotChatAttachments",
+    upload.accountKey,
+    [image.hash],
+  )
+  if (existing?.url) return existing.url
+  if (isUploadBackedOff(upload.backoffKey)) return null
+
+  const name = `image.${image.mediaType.slice("image/".length)}`
+  // Keep "/" raw in content_type (matching VS Code), while encoding other reserved characters.
+  const contentType = encodeURIComponent(image.mediaType).replace(/%2F/gi, "/")
+  const url = `${upload.uploadUrl}?name=${encodeURIComponent(name)}&content_type=${contentType}`
+  let attachmentUrl: string
+  try {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: githubCopilotChatAttachmentHeaders(upload.githubToken),
+      body: image.bytes,
+      redirect: "error",
+      signal: AbortSignal.timeout(upload.timeoutMs),
+    })
+    if (!response.ok) {
+      const detail = (await response.text().catch(() => ""))
+        .trim()
+        .slice(0, LOGGED_ERROR_CHARS)
+      if (BACKOFF_STATUSES.has(response.status)) {
+        uploadBackoffUntil.set(
+          upload.backoffKey,
+          Date.now() + UPLOAD_AUTH_BACKOFF_MS,
+        )
+      }
+      consola.warn(
+        `Copilot chat image upload failed (HTTP ${response.status})${detail ? `: ${detail}` : ""}; falling back to inline image`,
+      )
+      return null
+    }
+    const result = (await response.json()) as { url?: unknown } | null
+    if (
+      typeof result?.url !== "string"
+      || URL.parse(result.url)?.protocol !== "https:"
+    )
+      return null
+    attachmentUrl = result.url
+  } catch {
+    return null
+  }
+
+  await worker.execute("saveCopilotChatAttachments", upload.accountKey, [
+    { hash: image.hash, url: attachmentUrl },
+  ])
+  const [saved] = await worker.execute(
+    "readCopilotChatAttachments",
+    upload.accountKey,
+    [image.hash],
+  )
+  return saved?.url ?? attachmentUrl
+}
+
+export function isRejectedCopilotAttachmentError(text: string): boolean {
+  return REJECTED_ATTACHMENT_ERROR_PATTERN.test(text)
+}
+
+export function hasChangedCopilotAttachments(
+  previous: PreparedCopilotAttachments,
+  next: PreparedCopilotAttachments | undefined,
+): boolean {
+  if (!next || previous.attachments.length !== next.attachments.length)
+    return true
+  const nextByHash = new Map(
+    next.attachments.map(({ hash, url }) => [hash, url]),
+  )
+  return previous.attachments.some(
+    ({ hash, url }) => nextByHash.get(hash) !== url,
+  )
+}
+
+export async function discardCopilotAttachments(
+  prepared: PreparedCopilotAttachments | undefined,
+): Promise<boolean> {
+  if (!prepared?.attachments.length) return false
+  try {
+    await getUsageWorker().execute(
+      "deleteCopilotChatAttachments",
+      prepared.accountKey,
+      prepared.attachments,
+    )
+    return true
+  } catch {
+    return false
+  }
+}
+
+export async function discardRejectedCopilotChatAttachments(
+  response: Response,
+  prepared: PreparedCopilotAttachments | undefined,
+): Promise<boolean> {
+  if (response.status !== 400 || !prepared?.attachments.length) return false
+  const errorBody = await response
+    .clone()
+    .text()
+    .catch(() => "")
+  if (!isRejectedCopilotAttachmentError(errorBody)) return false
+
+  return await discardCopilotAttachments(prepared)
+}

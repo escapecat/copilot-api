@@ -1,7 +1,6 @@
 import type { Context } from "hono"
 
 import { events } from "fetch-event-stream"
-import { streamSSE } from "hono/streaming"
 
 import type {
   AnthropicMessagesPayload,
@@ -13,8 +12,11 @@ import type {
   ChatCompletionsPayload,
 } from "~/lib/types/chat-completions"
 
-import { type ModelConfig, type ResolvedProviderConfig } from "~/lib/config"
-import { getProviderModelConfig } from "~/lib/catalog/provider-model-catalog"
+import {
+  type ModelConfig,
+  type ResolvedProviderConfig,
+} from "@copilot-api/runtime/config"
+import { getProviderModelConfig } from "@copilot-api/runtime/catalog/provider-model-catalog"
 import {
   applyDashScopePreserveThinkingDefault,
   applyOpenAICompatibleContextCache,
@@ -22,6 +24,7 @@ import {
 } from "~/lib/providers/dashscope"
 import { HTTPError } from "~/lib/http/error"
 import { recordChatCompletionFirstToken } from "~/lib/http/first-token"
+import { streamGeneratedMessages } from "~/lib/http/messages-safeguards"
 import { debugJson, debugLazy } from "~/lib/logger"
 import { getProviderModelPdfSupport } from "~/lib/catalog/model-pdf-support"
 import { writeSSEIfConnected } from "~/lib/http/sse"
@@ -89,6 +92,7 @@ export const handleOpenAICompatibleProviderMessages = async (
   options: {
     forwardStructuredOutput?: boolean
     modelConfig: ModelConfig | undefined
+    omitTrailingThinkingSignature?: boolean
     payload: AnthropicMessagesPayload
     provider: string
     providerConfig: ResolvedProviderConfig
@@ -98,6 +102,7 @@ export const handleOpenAICompatibleProviderMessages = async (
   const {
     forwardStructuredOutput,
     modelConfig,
+    omitTrailingThinkingSignature,
     payload,
     provider,
     providerConfig,
@@ -138,8 +143,11 @@ export const handleOpenAICompatibleProviderMessages = async (
 
   if (isStreamingResponse) {
     return streamOpenAICompatibleProviderMessages({
+      baseUrl: providerConfig.baseUrl,
       c,
       modelConfig,
+      modelsDevProviderId: providerConfig.modelsDevProviderId,
+      omitTrailingThinkingSignature,
       payload,
       pricingCurrency: providerConfig.pricingCurrency,
       provider,
@@ -150,8 +158,10 @@ export const handleOpenAICompatibleProviderMessages = async (
 
   const jsonBody = (await upstreamResponse.json()) as ChatCompletionResponse
   return respondOpenAICompatibleProviderMessagesJson(c, {
+    baseUrl: providerConfig.baseUrl,
     body: jsonBody,
     modelConfig,
+    modelsDevProviderId: providerConfig.modelsDevProviderId,
     payload,
     pricingCurrency: providerConfig.pricingCurrency,
     provider,
@@ -318,16 +328,22 @@ export const applyOpenAICompatibleRequestOverrides = (
 }
 
 export const streamOpenAICompatibleProviderMessages = ({
+  baseUrl,
   c,
   modelConfig,
+  modelsDevProviderId,
+  omitTrailingThinkingSignature,
   payload,
   pricingCurrency,
   provider,
   upstreamResponse,
   usageEndpoint,
 }: {
+  baseUrl?: string
   c: Context
   modelConfig: ModelConfig | undefined
+  modelsDevProviderId?: string
+  omitTrailingThinkingSignature?: boolean
   payload: AnthropicMessagesPayload
   pricingCurrency: string | undefined
   provider: string
@@ -335,14 +351,20 @@ export const streamOpenAICompatibleProviderMessages = ({
   usageEndpoint?: TokenUsageEndpoint
 }): Response => {
   logger.debug("provider.messages.openai_compatible.streaming")
+  if (omitTrailingThinkingSignature) {
+    logger.debug(
+      "provider.messages.openai_compatible.omit_trailing_thinking_signature",
+    )
+  }
   const recordUsage = createProviderMessagesUsageRecorder(
     payload,
     provider,
     modelConfig,
     pricingCurrency,
     usageEndpoint,
+    { baseUrl, modelsDevProviderId },
   )
-  return streamSSE(c, async (stream) => {
+  return streamGeneratedMessages(c, async (stream) => {
     let usage: UsageTokens = {}
     const streamState: AnthropicStreamState = {
       messageStartSent: false,
@@ -385,7 +407,9 @@ export const streamOpenAICompatibleProviderMessages = ({
           usage = normalizeOpenAIUsage(parsed.usage)
         }
 
-        const events = translateChunkToAnthropicEvents(parsed, streamState)
+        const events = translateChunkToAnthropicEvents(parsed, streamState, {
+          omitTrailingThinkingSignature,
+        })
         for (const event of events) {
           const eventData = JSON.stringify(event)
           debugLazy(logger, () => [
@@ -449,8 +473,10 @@ export const parseOpenAICompatibleStreamChunk = (
 export const respondOpenAICompatibleProviderMessagesJson = (
   c: Context,
   options: {
+    baseUrl?: string
     body: ChatCompletionResponse
     modelConfig: ModelConfig | undefined
+    modelsDevProviderId?: string
     payload: AnthropicMessagesPayload
     pricingCurrency: string | undefined
     provider: string
@@ -458,8 +484,10 @@ export const respondOpenAICompatibleProviderMessagesJson = (
   },
 ): Response => {
   const {
+    baseUrl,
     body,
     modelConfig,
+    modelsDevProviderId,
     payload,
     pricingCurrency,
     provider,
@@ -471,6 +499,7 @@ export const respondOpenAICompatibleProviderMessagesJson = (
     modelConfig,
     pricingCurrency,
     usageEndpoint,
+    { baseUrl, modelsDevProviderId },
   )
   recordUsage(normalizeOpenAIUsage(body.usage))
 

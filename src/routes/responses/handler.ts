@@ -3,9 +3,10 @@ import type { Context } from "hono"
 import { streamSSE } from "hono/streaming"
 
 import {
+  getResponsesImageSoftLimit,
   isResponsesApiWebSearchEnabled as isConfiguredResponsesApiWebSearchEnabled,
-  resolveMappedModel,
-} from "~/lib/config"
+  resolveMappedModelTargets,
+} from "@copilot-api/runtime/config"
 import { createHandlerLogger, debugJson, debugJsonTail } from "~/lib/logger"
 import { recordResponsesFirstToken } from "~/lib/http/first-token"
 import { findEndpointModel } from "~/lib/catalog/models"
@@ -15,6 +16,7 @@ import { setPluginRequestModel } from "~/lib/http/request-events"
 import { readResponsesStreamEvent } from "~/lib/http/responses-stream-event"
 import { writeSSEIfConnected } from "~/lib/http/sse"
 import { isCodexUserAgent } from "~/routes/models/codex-models"
+import { isOpencodeUserAgent } from "~/routes/models/opencode-models"
 import {
   handleProviderResponsesForProvider,
   providerResponsesHandlerDependencies,
@@ -28,14 +30,26 @@ import {
 import {
   generateRequestIdFromPayload,
   getUUID,
+  hasTerminalCompactionTrigger,
   isResponsesStream,
 } from "~/lib/utils"
 import type {
+  CreateResponsesReturn,
   ResponsesPayload,
   ResponsesResult,
+  ResponsesStream,
   ResponsesTransport,
 } from "~/lib/types/responses"
 import { createResponses as createCopilotResponses } from "~/services/copilot/create-responses"
+import { resolveCopilotRequestRuntime } from "~/services/copilot/runtime"
+import { setRequestUpstreamQuotaTarget } from "~/lib/providers/upstream-quota-cooldown"
+import { createResponsesErrorServerSentEventChunk } from "~/services/responses-websocket-helpers"
+import {
+  executeWithModelTargetFailover,
+  peekResponsesStreamForFailover,
+  withUpstreamResponseHeaders,
+} from "~/services/upstream-failover"
+import { buildForwardedProviderResponseHeaders } from "~/routes/provider/utils"
 
 import { handleResponsesViaMessages } from "./messages-handler"
 import { createResponsesStreamTerminalTracker } from "./stream-failure"
@@ -48,10 +62,10 @@ import {
   applyDefaultReasoningSummary,
   applyResponsesApiContextManagement,
   compactInputByLatestCompaction,
+  countInputImages,
   filterReasoningForTransport,
   getResponsesTransportForModel,
   getResponsesRequestOptions,
-  hasTerminalCompactionTrigger,
   normalizeGuardianAgentMessages,
   normalizeInputImageDetails,
   normalizeResponsesReasoningContext,
@@ -68,15 +82,42 @@ const logger = createHandlerLogger("responses-handler")
 export const responsesHandlerDependencies = {
   createResponses: createCopilotResponses,
   findEndpointModel,
+  getResponsesImageSoftLimit,
   isResponsesApiWebSearchEnabled: isConfiguredResponsesApiWebSearchEnabled,
-  resolveMappedModel,
+  resolveMappedModelTargets,
 }
 
 export const handleResponses = async (c: Context) => {
-  const payload = await c.req.json<ResponsesPayload>()
-  setPluginRequestModel(payload.model)
-  const requestedModel = payload.model
-  payload.model = responsesHandlerDependencies.resolveMappedModel(payload.model)
+  const originalPayload = await c.req.json<ResponsesPayload>()
+  setPluginRequestModel(originalPayload.model)
+  const requestedModel = originalPayload.model
+  const targets =
+    responsesHandlerDependencies.resolveMappedModelTargets(requestedModel)
+  const hasFallbackTargets = targets.length > 1
+  const { response } = await executeWithModelTargetFailover({
+    requestedModel,
+    targets,
+    quotaTarget: { serviceTier: originalPayload.service_tier ?? undefined },
+    clientSignal: c.req.raw.signal,
+    execute: (targetModel) =>
+      handleResponsesForTarget(
+        c,
+        hasFallbackTargets ?
+          { ...structuredClone(originalPayload), model: targetModel }
+        : { ...originalPayload, model: targetModel },
+        requestedModel,
+        hasFallbackTargets,
+      ),
+  })
+  return response
+}
+
+const handleResponsesForTarget = async (
+  c: Context,
+  payload: ResponsesPayload,
+  requestedModel: string,
+  hasFallbackTargets = false,
+): Promise<Response> => {
   if (payload.model !== requestedModel) {
     consola.debug(
       `Resolved model mapping: ${requestedModel} -> ${payload.model}`,
@@ -89,11 +130,16 @@ export const handleResponses = async (c: Context) => {
   )
   if (providerModelAlias) {
     payload.model = providerModelAlias.model
-    return await handleProviderResponsesForProvider(c, {
+    const response = await handleProviderResponsesForProvider(c, {
       payload,
       provider: providerModelAlias.provider,
       publicModel: requestedModel,
     })
+    return withUpstreamResponseHeaders(
+      response,
+      providerModelAlias.provider,
+      payload.model,
+    )
   }
 
   const taskTitleModel = getCodexTaskTitleModel(
@@ -102,6 +148,7 @@ export const handleResponses = async (c: Context) => {
     "copilot",
   )
   if (taskTitleModel) payload.model = taskTitleModel
+  setRequestUpstreamQuotaTarget(payload.model)
   const publicModel = taskTitleModel ?? requestedModel
 
   debugJson(logger, "Responses request payload:", payload)
@@ -124,6 +171,7 @@ export const handleResponses = async (c: Context) => {
 
   const fallbackSessionId = sessionId ?? getUUID(requestId)
   logger.debug("Extracted session ID:", fallbackSessionId)
+  await resolveCopilotRequestRuntime()
   const selectedModel = responsesHandlerDependencies.findEndpointModel(
     payload.model,
   )
@@ -162,7 +210,7 @@ export const handleResponses = async (c: Context) => {
   }
   if (useMessagesFallback) {
     filterReasoningForTransport(payload, true)
-    return await handleResponsesViaMessages(c, {
+    const messagesResponse = await handleResponsesViaMessages(c, {
       payload,
       publicModel,
       targetModel: payload.model,
@@ -170,6 +218,11 @@ export const handleResponses = async (c: Context) => {
       requestId,
       sessionId: fallbackSessionId,
     })
+    return withUpstreamResponseHeaders(
+      messagesResponse,
+      "github-copilot",
+      payload.model,
+    )
   }
 
   if (!responsesTransport) {
@@ -238,35 +291,77 @@ export const handleResponses = async (c: Context) => {
 
   debugJson(logger, "Translated Responses payload:", payload)
 
-  const { vision, initiator: inferredInitiator } =
-    getResponsesRequestOptions(payload)
-  const initiator = subagentMarker ? "agent" : inferredInitiator
-
-  const response = await responsesHandlerDependencies.createResponses(payload, {
-    vision,
-    initiator,
-    subagentMarker,
-    requestId,
-    sessionId: fallbackSessionId,
-    clientSignal: c.req.raw.signal,
-    transport: responsesTransport,
-    allowCompactionHttpFallback:
-      selectedModel?.supported_endpoints?.includes(RESPONSES_ENDPOINT)
-      && hasTerminalCompactionTrigger(payload),
-  })
+  const imageLimitMessage = getInputImageLimitMessage(payload)
+  let response: CreateResponsesReturn
+  if (imageLimitMessage) {
+    logger.warn(
+      `Rejected Copilot Responses request locally (context_length_exceeded): ${imageLimitMessage}`,
+    )
+    if (!isStreamingRequested(payload)) {
+      return c.json(
+        {
+          error: {
+            code: "context_length_exceeded",
+            message: imageLimitMessage,
+            param: "input",
+            type: "invalid_request_error",
+          },
+        },
+        400,
+      )
+    }
+    response = streamContextLengthExceeded(imageLimitMessage)
+  } else {
+    const { vision, initiator } = getResponsesRequestOptions(payload)
+    response = await responsesHandlerDependencies.createResponses(payload, {
+      vision,
+      initiator: subagentMarker ? "agent" : initiator,
+      subagentMarker,
+      requestId,
+      sessionId: fallbackSessionId,
+      clientSignal: c.req.raw.signal,
+      transport: responsesTransport,
+      allowCompactionHttpFallback:
+        selectedModel?.supported_endpoints?.includes(RESPONSES_ENDPOINT)
+        && hasTerminalCompactionTrigger(payload),
+    })
+  }
 
   if (isStreamingRequested(payload) && isResponsesStream(response)) {
     logger.debug("Forwarding native Responses stream")
-    return streamSSE(c, async (stream) => {
+    const shouldPeekEarlyWebSocketError =
+      !imageLimitMessage
+      && hasFallbackTargets
+      && responsesTransport === "websocket"
+    const prepared =
+      shouldPeekEarlyWebSocketError ?
+        await peekResponsesStreamForFailover(response)
+      : { stream: response }
+    if ("error" in prepared) {
+      const { error } = prepared
+      const headers = buildForwardedProviderResponseHeaders(error.headers)
+      headers.set("content-type", "application/json; charset=UTF-8")
+      return new Response(
+        JSON.stringify({
+          error: {
+            message: error.message,
+            ...error.error,
+          },
+        }),
+        {
+          status: error.statusCode,
+          headers,
+        },
+      )
+    }
+
+    const streamResponse = streamSSE(c, async (stream) => {
       const idTracker = createStreamIdTracker()
       const terminalTracker = createResponsesStreamTerminalTracker(publicModel)
       let usage: UsageTokens = {}
-      const iterator = response[Symbol.asyncIterator]()
 
       try {
-        for await (const chunk of {
-          [Symbol.asyncIterator]: () => iterator,
-        }) {
+        for await (const chunk of prepared.stream) {
           debugJson(logger, "Responses stream chunk:", chunk)
           const parsedEvent = readResponsesStreamEvent(chunk)
           terminalTracker.observe(parsedEvent)
@@ -291,17 +386,24 @@ export const handleResponses = async (c: Context) => {
           )
         }
       } finally {
-        await iterator.return?.()
         recordUsage(usage)
 
         const failure = terminalTracker.finalize(idTracker.responseId)
-        if (failure && (await writeSSEIfConnected(stream, failure.sse))) {
-          logger.warn(
-            `Responses stream ended without a terminal event; sent response.failed (${failure.code}: ${failure.message})`,
-          )
+        if (failure) {
+          const sent = await writeSSEIfConnected(stream, failure.sse)
+          if (sent && !imageLimitMessage) {
+            logger.warn(
+              `Responses stream ended without a terminal event; sent response.failed (${failure.code}: ${failure.message})`,
+            )
+          }
         }
       }
     })
+    return withUpstreamResponseHeaders(
+      streamResponse,
+      "github-copilot",
+      payload.model,
+    )
   }
 
   debugJsonTail(logger, "Forwarding native Responses result:", {
@@ -315,11 +417,38 @@ export const handleResponses = async (c: Context) => {
       result.copilot_usage?.total_nano_aiu,
     ),
   })
-  return c.json(result)
+  return withUpstreamResponseHeaders(
+    c.json(result),
+    "github-copilot",
+    payload.model,
+  )
 }
 
 const isStreamingRequested = (payload: ResponsesPayload): boolean =>
   Boolean(payload.stream)
+
+// Leave room for clients such as Codex to compact the same image history.
+const getInputImageLimitMessage = (
+  payload: ResponsesPayload,
+): string | undefined => {
+  const imageCount = countInputImages(payload)
+  const limit = responsesHandlerDependencies.getResponsesImageSoftLimit()
+  if (imageCount < limit || hasTerminalCompactionTrigger(payload)) {
+    return undefined
+  }
+
+  return `The Responses request has ${imageCount} images, reaching the local image threshold (responsesImageSoftLimit: ${limit}). Compact the conversation or start a new one.`
+}
+
+const streamContextLengthExceeded = async function* (
+  message: string,
+): ResponsesStream {
+  await Promise.resolve()
+  yield createResponsesErrorServerSentEventChunk(
+    message,
+    "context_length_exceeded",
+  )
+}
 
 const shouldFallbackToMessages = (
   c: Context,
@@ -327,8 +456,16 @@ const shouldFallbackToMessages = (
   selectedModel: { supported_endpoints?: Array<string> } | undefined,
   responsesTransport: ResponsesTransport | null,
 ): boolean => {
-  if (isCodexUserAgent(c.req.header("user-agent"))) {
+  const userAgent = c.req.header("user-agent")
+  if (isCodexUserAgent(userAgent)) {
     return !(modelId.startsWith("gpt") || modelId.startsWith("codex"))
+  }
+
+  if (
+    isOpencodeUserAgent(userAgent)
+    && !(modelId.startsWith("gpt") || modelId.startsWith("codex"))
+  ) {
+    return true
   }
 
   if (responsesTransport) {

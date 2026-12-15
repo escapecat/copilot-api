@@ -8,21 +8,22 @@ import {
   getAlphaSearchModel,
   getMessageApiWebSearchModel,
   getOpencodeModelContextWindow,
+  getResponsesImageSoftLimit,
   invalidateConfigCache,
   mergeConfigWithDefaults,
   reloadConfig,
   setConfiguredApiKeys,
   writeConfigToDisk,
   type AppConfig,
-} from "~/lib/config/config-store"
+} from "@copilot-api/runtime/config/config-store"
 import {
   getClaudeAutoModel,
   getSmallModel,
   getSmallModelForProvider,
   isOutputEncryptedContentDisabled,
-} from "~/lib/config/model-policy"
-import { PATHS } from "~/lib/storage/paths"
-import { state } from "~/lib/state"
+} from "@copilot-api/runtime/config/model-policy"
+import { PATHS } from "@copilot-api/runtime/storage/paths"
+import { state } from "@copilot-api/runtime/state"
 
 interface StoredConfig {
   auth: {
@@ -171,6 +172,27 @@ test("reloadConfig refreshes and clears encrypted output model exclusions", () =
     )
   }
 })
+
+test.each([
+  { configured: undefined, expected: 45 },
+  { configured: 1, expected: 1 },
+  { configured: 52, expected: 52 },
+  { configured: 0, expected: 45 },
+  { configured: -1, expected: 45 },
+  { configured: 2.5, expected: 45 },
+  { configured: "52", expected: 45 },
+])(
+  "reads the Copilot Responses image threshold %j",
+  ({ configured, expected }) => {
+    const configPath = useTempConfigPath()
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({ responsesImageSoftLimit: configured }),
+    )
+    reloadConfig()
+    expect(getResponsesImageSoftLimit()).toBe(expected)
+  },
+)
 
 test.each([
   { configured: undefined, expected: 400_000 },

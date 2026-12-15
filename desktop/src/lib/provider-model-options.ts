@@ -1,4 +1,4 @@
-import type { ProviderModelOptions } from '../types/ipc'
+import type { ProviderModelOptions } from '../../shared/types/ipc'
 
 export function parseModelSelection(value: string): string[] {
   return [
@@ -23,6 +23,7 @@ export function mergeProviderModelOptions(
   if (!Array.isArray(models)) return result
   for (const model of models as unknown[]) {
     if (!model || typeof model !== 'object' || !('id' in model)) continue
+    if ('is_model_mapping' in model && model.is_model_mapping === true) continue
     const id = model.id
     if (typeof id !== 'string') continue
     for (const [name, ids] of Object.entries(result)) {

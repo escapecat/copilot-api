@@ -1,14 +1,14 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
 import { Hono } from "hono"
-import type { ResolvedProviderConfig } from "~/lib/config"
-import { DEFAULT_IMAGE_MODELS } from "~/lib/catalog/image-models"
+import type { ResolvedProviderConfig } from "@copilot-api/runtime/config"
+import { DEFAULT_IMAGE_MODELS } from "@copilot-api/core/image-models"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-import { invalidateConfigCache } from "~/lib/config/config-store"
-import { PATHS } from "~/lib/storage/paths"
-import { state } from "~/lib/state"
+import { invalidateConfigCache } from "@copilot-api/runtime/config/config-store"
+import { PATHS } from "@copilot-api/runtime/storage/paths"
+import { state } from "@copilot-api/runtime/state"
 import { closeUsageStore, getTokenUsageEventsPage } from "~/lib/token-usage"
 import { traceIdMiddleware } from "~/lib/http/trace"
 import { imageRouteDependencies, imageRoutes } from "~/routes/images/route"
@@ -28,13 +28,16 @@ const originalState = {
   copilotApiUrl: state.copilotApiUrl,
   codexAccessToken: state.codexAccessToken,
   codexAccountId: state.codexAccountId,
+  vsCodeVersion: state.vsCodeVersion,
 }
 const originalConfigPath = PATHS.CONFIG_PATH
 const originalDependencies = { ...imageRouteDependencies }
 const environmentKeys = [
+  "COPILOT_API_BASE_URL",
   "COPILOT_API_ENTERPRISE_URL",
   "COPILOT_API_OAUTH_APP",
   "COPILOT_API_SQLITE_DB_PATH",
+  "GITHUB_COPILOT_PROVIDER_BASE_URL",
 ] as const
 const originalEnvironment = environmentKeys.map(
   (key) => [key, process.env[key]] as const,
@@ -83,6 +86,7 @@ beforeEach(() => {
     copilotToken: "different-chat-token",
     accountType: "individual",
     copilotApiUrl: undefined,
+    vsCodeVersion: undefined,
     verbose: false,
   })
   configure(true)
@@ -159,13 +163,16 @@ describe("Copilot images routing", () => {
           accept: "application/json",
           "copilot-integration-id": "vscode-chat",
           "copilot-harness-id": "copilot-sdk",
-          "editor-version": "copilot/1.0.103-unstable.r40031404408.gba6c003",
+          "copilot-harness-version": "1.0.122-unstable.r48192117278.g64d038d",
+          "editor-version": "vscode/1.150.0",
           "openai-intent": "conversation-agent",
           "x-initiator": "agent",
           "x-github-api-version": "2026-08-01",
           "x-client-machine-id": state.vsCodeDeviceId,
         })
-        expect(headers.get("user-agent")).toContain("client/vscode-agent-host")
+        expect(headers.get("user-agent")).toBe(
+          `copilot/1.0.122-unstable.r48192117278.g64d038d (${process.platform} unknown) term/unknown client/vscode-agent-host`,
+        )
         expect(headers.get("x-interaction-id")).toMatch(
           /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u,
         )
@@ -236,6 +243,19 @@ describe("Copilot images routing", () => {
       },
     )
   }
+
+  test("uses the runtime VS Code version when already initialized", async () => {
+    state.vsCodeVersion = "1.151.0"
+    const response = await post("/v1/images/generations", {
+      model: alias,
+      prompt: "cat",
+    })
+    expect(response.status).toBe(200)
+    expect(
+      new Headers(fetchMock.mock.calls[0][1]?.headers).get("editor-version"),
+    ).toBe("vscode/1.151.0")
+    await response.text()
+  })
 
   test("supplies JSON content type when generations omit it", async () => {
     const response = await app().request("/v1/images/generations", {
@@ -581,7 +601,8 @@ describe("Copilot images upstream selection", () => {
     },
   )
 
-  test("uses the API URL supplied by the Copilot session", () => {
+  test("uses the session API URL when the client gateway URL is configured", () => {
+    process.env.COPILOT_API_BASE_URL = "http://localhost:4141"
     state.copilotApiUrl = "https://copilot.example.test"
     expect(
       resolveCopilotImagesUrl(
@@ -589,6 +610,21 @@ describe("Copilot images upstream selection", () => {
         "generations",
       ),
     ).toBe("https://copilot.example.test/v1/images/generations")
+  })
+
+  test("forwards images to the explicit upstream host", async () => {
+    process.env.GITHUB_COPILOT_PROVIDER_BASE_URL =
+      "https://api.githubcopilot.com/"
+    state.copilotApiUrl = "https://api.business.githubcopilot.com"
+    const response = await post("/v1/images/generations?test=1", {
+      model: alias,
+      prompt: "cat",
+    })
+    expect(response.status).toBe(200)
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      "https://api.githubcopilot.com/v1/images/generations?test=1",
+    )
+    await response.text()
   })
 
   test("honors the enterprise domain", () => {

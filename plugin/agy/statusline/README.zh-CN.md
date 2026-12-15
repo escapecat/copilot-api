@@ -4,7 +4,7 @@
 
 这是 [copilot-api](https://github.com/caozhiyuan/copilot-api) 仓库中的独立 `agy` 状态栏插件，数据来自 CLI 提供的状态信息和本地会话日志。
 
-支持 **Windows、macOS、Linux**，要求 Node.js 20+，无需安装 npm 依赖。
+支持 **Windows、macOS、Linux**，推荐 **Bun**（状态栏启动刷新更快），也兼容 Node.js 20+，无需安装 npm 依赖。
 
 ## 从 GitHub 安装（推荐）
 
@@ -17,19 +17,19 @@ agy plugin list
 
 ### 首次启动直接显示
 
-安装插件后，在打开 AGY 之前从普通终端运行安装脚本。
+安装插件后，在打开 AGY 之前从普通终端运行安装脚本。使用 `bun` 运行会把状态栏配置为 Bun 执行（推荐），未安装 Bun 时把 `bun` 换成 `node` 即可。
 
 **Windows PowerShell：**
 
 ```powershell
-node "$HOME\.gemini\config\plugins\copilot-api-statusline\scripts\install.js"
+bun "$HOME\.gemini\config\plugins\copilot-api-statusline\scripts\install.js"
 agy
 ```
 
 **macOS / Linux：**
 
 ```sh
-node "$HOME/.gemini/config/plugins/copilot-api-statusline/scripts/install.js"
+bun "$HOME/.gemini/config/plugins/copilot-api-statusline/scripts/install.js"
 agy
 ```
 
@@ -63,7 +63,9 @@ agy plugin validate https://github.com/caozhiyuan/copilot-api/tree/dev/plugin/ag
 要切换到本插件，先用 `agy plugin list --json` 找到已安装的插件目录，进入该目录后执行以下命令。
 
 ```sh
-node ./scripts/install.js --force
+bun ./scripts/install.js --force
+# 或使用 Node.js：
+# node ./scripts/install.js --force
 ```
 
 本地开发时，也可以从检出的仓库执行安装脚本。状态栏会使用该仓库内的脚本路径，使用期间请保留该目录。
@@ -72,7 +74,7 @@ node ./scripts/install.js --force
 
 ```text
 🤖 Gemini 4 Argon (Medium)  WORKING  SUB 2 RUN | 5 FOUND | WORKFLOW AGENTS 8
-CTX [##------------] 14.2% (149K/1.0M) | IN 2.4M | OUT 161K
+CTX [##------------] 14.2% (149K) | IN 2.4M | OUT 161K
 CACHE HIT  Last request 96.2% | Session 93.8%
 QUOTA gemini-weekly: 94%
 ```
@@ -84,7 +86,7 @@ QUOTA gemini-weekly: 94%
 | `SUB N RUN` | 官方 Statusline JSON 中正在运行的子 Agent 数量 |
 | `N FOUND` | 从本地日志和元数据中发现的普通子 Agent 会话数，包含嵌套子 Agent |
 | `WORKFLOW AGENTS N` | 从本地任务日志和报告中发现的 Workflow Agent 会话数，按 ID 去重 |
-| `CTX` | 主 Agent 的上下文使用率，**不是**自动压缩阈值 |
+| `CTX` | AGY 上报的主 Agent 上下文使用率（与 `/context` 一致），括号内为最近一次请求的实际输入 Token 数 |
 | `IN / OUT` | 主会话及已发现的普通子 Agent、Workflow Agent 的 Token 累计 |
 | `CACHE HIT` · `Last request` | 主 Agent 最近一次请求的缓存命中率 |
 | `CACHE HIT` · `Session` | 根据本地日志汇总当前会话、普通子 Agent 和 Workflow Agent 的缓存命中率 |
@@ -124,6 +126,7 @@ agy plugin uninstall copilot-api-statusline
 在 copilot-api 仓库根目录执行：
 
 ```sh
+bun test plugin/agy/statusline/scripts/statusline.test.js
 node --check plugin/agy/statusline/scripts/statusline.js
 node --check plugin/agy/statusline/scripts/install.js
 node --test plugin/agy/statusline/scripts/statusline.test.js
@@ -133,7 +136,7 @@ agy plugin validate ./plugin/agy/statusline
 - **找不到安装 Skill**。重新安装插件后，在 AGY 中执行 `/skills reload` 或重启 AGY。
 - **`Session N/A`**。本地日志可能还未写出，或暂时没有输入用量。可检查日志路径变量。
 - **GitHub 安装失败**：升级 AGY，或按上面的本地安装方式安装。
-- **完全没有状态栏**：检查 `node`、`agy plugin list --json`、`statusLine` 设置。
+- **完全没有状态栏**：检查 `bun` 或 `node`、`agy plugin list --json`、`statusLine` 设置。
 - **插件校验失败**：运行 `agy plugin validate ./plugin/agy/statusline`，按报错排查。
 
 Node.js 的模拟数据单元测试已提供，但**尚未完成各系统真实 AGY CLI 安装和真实日志格式验证**。

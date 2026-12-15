@@ -2,17 +2,17 @@ import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
 import { Hono } from "hono"
 import { existsSync } from "node:fs"
 
-import type { ResolvedProviderConfig } from "~/lib/config"
+import type { ResolvedProviderConfig } from "@copilot-api/runtime/config"
 
-const actualConfigModule = await import("~/lib/config")
-const actualTokenModule = await import("~/lib/auth/token")
+const actualConfigModule = await import("@copilot-api/runtime/config")
+const actualTokenModule = await import("@copilot-api/runtime/auth/token")
 
 let codexProviderConfig: ResolvedProviderConfig | null = null
 let openrouterProviderConfig: ResolvedProviderConfig | null = null
 let xaiProviderConfig: ResolvedProviderConfig | null = null
 let modelMappings: Record<string, string> = {}
 
-await mock.module("~/lib/config", () => ({
+await mock.module("@copilot-api/runtime/config", () => ({
   ...actualConfigModule,
   getProviderConfig: (provider: string) => {
     if (provider === "codex") return codexProviderConfig
@@ -29,34 +29,28 @@ await mock.module("~/lib/config", () => ({
   resolveMappedModel: (model: string) => modelMappings[model] ?? model,
 }))
 
-await mock.module("~/lib/auth/token", () => ({
+await mock.module("@copilot-api/runtime/auth/token", () => ({
   ...actualTokenModule,
   setupCodexToken: async () => {},
 }))
 
-const { state } = await import("~/lib/state")
-const { forwardCodexImages, resolveCodexImagesUrl } = await import(
-  "~/services/codex/images"
-)
-const { imageRouteDependencies, imageRoutes } = await import(
-  "~/routes/images/route"
-)
-const { imageForwardDependencies } = await import(
-  "~/routes/images/forward-provider-images"
-)
+const { state } = await import("@copilot-api/runtime/state")
+const { forwardCodexImages, resolveCodexImagesUrl } =
+  await import("~/services/codex/images")
+const { imageRouteDependencies, imageRoutes } =
+  await import("~/routes/images/route")
+const { imageForwardDependencies } =
+  await import("~/routes/images/forward-provider-images")
 const { providerImageRoutes } = await import("~/routes/provider/images/route")
-const { multipartEditDependencies } = await import(
-  "~/routes/images/multipart-edits"
-)
+const { multipartEditDependencies } =
+  await import("~/routes/images/multipart-edits")
 const { createServer } = await import("~/server")
 const server = createServer()
-const { closeUsageStore, getTokenUsageEventsPage } = await import(
-  "~/lib/token-usage"
-)
+const { closeUsageStore, getTokenUsageEventsPage } =
+  await import("~/lib/token-usage")
 const { GatewayPlugins } = await import("~/lib/plugins/gateway-plugins")
-const { CODEX_CLI_VERSION, createMediaStudioClient } = await import(
-  "../desktop/electron/media-studio"
-)
+const { CODEX_CLI_VERSION, createMediaStudioClient } =
+  await import("../desktop/electron/media-studio")
 const escapedCodexCliVersion = CODEX_CLI_VERSION.replaceAll(".", "\\.")
 const codexCliUserAgentPattern = new RegExp(
   `^codex_cli_rs/${escapedCodexCliVersion} \\(.+; .+\\) unknown$`,

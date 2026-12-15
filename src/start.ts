@@ -6,19 +6,24 @@ import { setTimeout as delay } from "node:timers/promises"
 import { serve, type ServerHandler } from "srvx"
 
 import { runProviderSetup } from "./auth"
-import { isGitHubCopilotEnabled } from "./lib/providers/github-copilot-provider"
-import { listEnabledProviders, mergeConfigWithDefaults } from "./lib/config"
-import { setupCopilotRuntime } from "~/lib/providers/copilot-runtime"
+import { isGitHubCopilotEnabled } from "@copilot-api/runtime/providers/github-copilot-provider"
+import {
+  listEnabledProviders,
+  mergeConfigWithDefaults,
+} from "@copilot-api/runtime/config"
+import { withConfigMutation } from "@copilot-api/runtime/config/config-mutation"
+import { setupCopilotRuntime } from "~/services/copilot/runtime"
+import { readSelectedGitHubToken } from "@copilot-api/runtime/auth/copilot-accounts"
 import {
   GITHUB_TOKEN_ENV,
-  readGitHubToken,
   readGitHubTokenFromEnv,
-} from "./lib/auth/credential-store"
-import { startModelsDevCache } from "./lib/catalog/models-dev-cache"
-import { initOpencodeVersion } from "./lib/providers/opencode"
-import { ensurePaths, PATHS } from "./lib/storage/paths"
+} from "@copilot-api/runtime/auth/credential-store"
+import { startModelsDevCache } from "@copilot-api/runtime/catalog/models-dev-cache"
+import { initOpencodeVersion } from "@copilot-api/runtime/providers/opencode"
+import { ensurePaths, PATHS } from "@copilot-api/runtime/storage/paths"
 import { initProxyFromEnv } from "./lib/http/proxy"
 import {
+  getConfiguredAdminApiKeys,
   getConfiguredApiKeys,
   getMissingApiKeysMessage,
 } from "./lib/auth/request-auth"
@@ -26,8 +31,9 @@ import {
   DEFAULT_SERVER_HOST,
   formatServerUrl,
   resolveServerBinding,
-} from "./lib/http/server-host"
-import { state } from "./lib/state"
+} from "@copilot-api/runtime/http/server-host"
+import { state } from "@copilot-api/runtime/state"
+import { defaultOAuthLoginSessionManager } from "~/services/auth/oauth-login-session"
 import { loadGatewayPlugins } from "./lib/plugins/gateway-plugins"
 import {
   registerProcessCleanup,
@@ -41,6 +47,22 @@ interface RunServerOptions {
   githubToken?: string
   showToken: boolean
   proxyEnv: boolean
+  consoleSetup?: boolean
+}
+
+export interface ConsoleSetupModeInput {
+  consoleSetup: boolean
+  hasBuiltConsoleWeb: boolean
+  isInteractiveTerminal: boolean
+  hasAdminApiKey: boolean
+}
+
+export function shouldStartInConsoleSetupMode(
+  input: ConsoleSetupModeInput,
+): boolean {
+  if (!input.hasAdminApiKey) return false
+  if (input.consoleSetup) return true
+  return !input.isInteractiveTerminal && input.hasBuiltConsoleWeb
 }
 
 type GitHubTokenSource = "cli" | "env" | "file"
@@ -56,7 +78,7 @@ async function resolveGitHubToken(
   const envToken = readGitHubTokenFromEnv()
   if (envToken) return { token: envToken, source: "env" }
 
-  const fileToken = await readGitHubToken()
+  const fileToken = await readSelectedGitHubToken()
   if (fileToken) return { token: fileToken, source: "file" }
 
   return null
@@ -66,7 +88,6 @@ async function setupCopilotMode(
   githubToken: string,
   source: GitHubTokenSource,
 ): Promise<void> {
-  state.githubTokenSource = source
   consola.info(
     source === "cli" ? "Using provided GitHub token"
     : source === "env" ?
@@ -74,14 +95,24 @@ async function setupCopilotMode(
     : "Using GitHub token from local file",
   )
 
-  await setupCopilotRuntime(githubToken)
+  await setupCopilotRuntime(githubToken, source)
 }
 
-async function setupProviderMode(): Promise<void> {
+async function setupProviderMode(options: {
+  allowConsoleSetup: boolean
+  serverUrl: string
+}): Promise<void> {
   const enabledProviders = listEnabledProviders()
 
   if (enabledProviders.length > 0) {
     consola.info(`Using enabled providers: ${enabledProviders.join(", ")}`)
+    return
+  }
+
+  if (options.allowConsoleSetup) {
+    consola.info(
+      `No enabled providers configured. Starting in Web Console setup mode. Open ${options.serverUrl}/console and sign in with auth.adminApiKey from ${PATHS.CONFIG_PATH}.`,
+    )
     return
   }
 
@@ -94,9 +125,9 @@ async function setupProviderMode(): Promise<void> {
   consola.info("No enabled providers found. Setting one up...")
   await runProviderSetup()
 
-  if (state.githubToken && isGitHubCopilotEnabled()) {
-    // The setup flow persisted the token with the credential store.
-    await setupCopilotMode(state.githubToken, "file")
+  const credentials = await resolveGitHubToken(undefined)
+  if (credentials && isGitHubCopilotEnabled()) {
+    await setupCopilotMode(credentials.token, credentials.source)
     return
   }
 
@@ -113,14 +144,13 @@ export async function runServer(options: RunServerOptions): Promise<void> {
   const tlsModule = await import("./lib/http/tls")
   tlsModule.enableSystemCACompat()
 
-  const { attachConsolaLogBuffer } = await import(
-    "./lib/logs/server-log-buffer"
-  )
+  const { attachConsolaLogBuffer } =
+    await import("./lib/logs/server-log-buffer")
   attachConsolaLogBuffer()
 
   consola.options.throttle = 0
 
-  const config = mergeConfigWithDefaults()
+  const config = await withConfigMutation(mergeConfigWithDefaults)
 
   const configuredApiKeys = getConfiguredApiKeys()
   const binding = resolveServerBinding(
@@ -151,6 +181,14 @@ export async function runServer(options: RunServerOptions): Promise<void> {
   await startModelsDevCache()
 
   const serverUrl = formatServerUrl(binding.clientHostname, options.port)
+  const { hasBuiltConsoleWebDir } = await import("./routes/console/route")
+  const hasBuiltConsoleWeb = hasBuiltConsoleWebDir()
+  const allowConsoleSetup = shouldStartInConsoleSetupMode({
+    consoleSetup: Boolean(options.consoleSetup),
+    hasBuiltConsoleWeb,
+    isInteractiveTerminal: Boolean(process.stdin.isTTY && process.stdout.isTTY),
+    hasAdminApiKey: getConfiguredAdminApiKeys().length > 0,
+  })
 
   const resolvedGitHubToken =
     isGitHubCopilotEnabled() ?
@@ -162,23 +200,17 @@ export async function runServer(options: RunServerOptions): Promise<void> {
       resolvedGitHubToken.source,
     )
   } else {
-    await setupProviderMode()
+    await setupProviderMode({ allowConsoleSetup, serverUrl })
   }
 
-  const { hasBuiltConsoleWebDir } = await import("./routes/console/route")
-  const startupLinks = [
-    `🌐 Dashboard Viewer: ${serverUrl}/usage-viewer?endpoint=${serverUrl}/usage`,
-    ...(hasBuiltConsoleWebDir() ?
-      [`🖥️  Web Console:      ${serverUrl}/console`]
-    : []),
-  ]
-  consola.box(startupLinks.join("\n"))
+  consola.box(formatStartupLinks(serverUrl, hasBuiltConsoleWeb).join("\n"))
 
   const { createServer } = await import("./server")
   const plugins = await loadGatewayPlugins(process.env.COPILOT_API_PLUGINS, {
     port: options.port,
     baseDir: PATHS.APP_DIR,
   })
+  registerProcessCleanup(() => defaultOAuthLoginSessionManager.cancelAll())
   if (plugins) registerProcessCleanup(() => plugins.close())
   const server = createServer({
     networkExposed: binding.networkExposed,
@@ -186,16 +218,13 @@ export async function runServer(options: RunServerOptions): Promise<void> {
     plugins,
   })
 
-  const { initializeApiKeyQuotas } = await import(
-    "./lib/auth/api-key-quota-runtime"
-  )
-  const { startTokenUsageRetention } = await import(
-    "./lib/token-usage/retention"
-  )
+  const { initializeApiKeyQuotas } =
+    await import("./lib/auth/api-key-quota-runtime")
+  const { startTokenUsageRetention } =
+    await import("./lib/token-usage/retention")
   const { startVideoUsageSettlement } = await import("./lib/video-settlement")
-  const { settlePendingVideoUsage } = await import(
-    "./services/xai/video-usage-settlement"
-  )
+  const { settlePendingVideoUsage } =
+    await import("./services/xai/video-usage-settlement")
   await startTokenUsageRetention()
   if (config.auth?.apiKeyConfigs?.some((key) => key.quota)) {
     try {
@@ -272,6 +301,12 @@ export const start = defineCommand({
       default: false,
       description: "Initialize proxy from environment variables",
     },
+    "console-setup": {
+      type: "boolean",
+      default: false,
+      description:
+        "Start without configured providers so initial authorization can be completed in the Web Console",
+    },
   },
   async run({ args }) {
     const port = parseServerPort(args.port)
@@ -286,9 +321,20 @@ export const start = defineCommand({
       githubToken: args["github-token"],
       showToken: args["show-token"],
       proxyEnv: args["proxy-env"],
+      consoleSetup: args["console-setup"],
     })
   },
 })
+
+export function formatStartupLinks(
+  serverUrl: string,
+  includeWebConsole: boolean,
+): Array<string> {
+  return [
+    ...(includeWebConsole ? [`💻 Web Console:      ${serverUrl}/console`] : []),
+    `🌐 Dashboard Viewer: ${serverUrl}/usage-viewer`,
+  ]
+}
 
 export function parseServerPort(value: string): number | null {
   const trimmed = value.trim()

@@ -7,6 +7,7 @@ import {
   spyOn,
   test,
 } from "bun:test"
+import * as config from "@copilot-api/runtime/config"
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -19,8 +20,12 @@ import {
   type GatewayPluginEvents,
 } from "~/lib/plugins/gateway-plugins"
 import { requestContext, type RequestTiming } from "~/lib/http/request-context"
-import { requestEventsMiddleware } from "~/lib/http/request-events"
+import {
+  requestEventsMiddleware,
+  startRequestTiming,
+} from "~/lib/http/request-events"
 import { writeSSEIfConnected } from "~/lib/http/sse"
+import { state } from "@copilot-api/runtime/state"
 import { openSqliteDatabase } from "~/lib/storage/sqlite"
 import {
   closeUsageStore,
@@ -30,6 +35,10 @@ import {
   recordTokenUsageEvent,
 } from "~/lib/token-usage"
 import { traceIdMiddleware } from "~/lib/http/trace"
+import {
+  handleMessagesWithSafeguards,
+  safeguardsRouteDependencies,
+} from "~/routes/messages/safeguards-route"
 
 const previousDb = process.env.COPILOT_API_SQLITE_DB_PATH
 let now = 100
@@ -118,6 +127,7 @@ function completed(
   output: number,
   model = "test-model",
   outcome: RequestTiming["outcome"] = "completed",
+  safeguardDurationMs: number | null = null,
 ) {
   requestContext.run(
     {
@@ -126,14 +136,13 @@ function completed(
       userAgent: "test",
       sessionAffinity: "session",
       parentSessionId: undefined,
-      requestTiming: {
+      requestTiming: Object.assign(startRequestTiming().timing, {
         id,
         firstTokenMs,
         durationMs,
+        safeguardDurationMs,
         outcome,
-        hasUsage: false,
-        recordFirstToken() {},
-      },
+      }),
     },
     () => usage(output, model),
   )
@@ -196,16 +205,163 @@ describe("stored User-Agent", () => {
 
 describe("persisted request timing", () => {
   test.each([
+    { outcome: "completed", stream: false },
+    { outcome: "error", stream: false },
+    { outcome: "cancelled", stream: false },
+    { outcome: "completed", stream: true },
+  ] as const)(
+    "stores the parent's safeguard wait separately from reviewer timing %j",
+    async ({ outcome, stream }) => {
+      const deadline = new AbortController()
+      const timeout = spyOn(AbortSignal, "timeout").mockReturnValue(
+        deadline.signal,
+      )
+      const settings = spyOn(config, "getConfig").mockReturnValue({
+        claudeSafeguardsModel: "reviewer",
+      })
+      const tool = {
+        type: "tool_use",
+        id: "toolu_write",
+        name: "Write",
+        input: { file_path: "main.ts", content: "export {}" },
+      }
+      const verdict = { id: tool.id, outcome: "not_flagged" }
+      const reviewer = spyOn(
+        safeguardsRouteDependencies,
+        "handleCompletionPayload",
+      ).mockImplementation(() => {
+        now = 300
+        usage(3, "reviewer")
+        now = 450
+        if (outcome === "cancelled") deadline.abort()
+        const response =
+          outcome === "error" ?
+            new Response(null, { status: 502 })
+          : Response.json({
+              content: [
+                { type: "text", text: JSON.stringify({ verdicts: [verdict] }) },
+              ],
+            })
+        return Promise.resolve(response)
+      })
+      try {
+        const server = app()
+        server.post("/v1/messages", (c) =>
+          handleMessagesWithSafeguards(c, () => {
+            if (stream) {
+              now = 150
+              first()
+            }
+            now = 200
+            usage(50, "main")
+            if (stream) {
+              const frames = [
+                { type: "content_block_start", index: 0, content_block: tool },
+                { type: "content_block_stop", index: 0 },
+                { type: "message_delta", delta: { stop_reason: "tool_use" } },
+                { type: "message_stop" },
+              ]
+              return Promise.resolve(
+                c.text(
+                  frames
+                    .map((frame) => `data: ${JSON.stringify(frame)}\n\n`)
+                    .join(""),
+                  200,
+                  { "content-type": "text/event-stream" },
+                ),
+              )
+            }
+            return Promise.resolve(
+              c.json({ content: [tool], stop_reason: "tool_use" }),
+            )
+          }),
+        )
+        const response = await server.request("/v1/messages", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "anthropic-beta": "dangerous-tool-use-2026-09-03",
+            "user-agent": "claude-code-test",
+            "x-claude-code-session-id": "conversation",
+            "x-claude-code-agent-id": "agent",
+          },
+          body: JSON.stringify({
+            model: "main",
+            stream,
+            messages: [{ role: "user", content: "Create main.ts" }],
+            safeguards: [
+              {
+                type: "dangerous_tool_use",
+                classifier_context: {
+                  permission_mode: "auto",
+                  live_cwd: "/work",
+                  trusted_directories: ["/work"],
+                },
+              },
+            ],
+          }),
+        })
+        if (stream) expect(await response.text()).toContain("safeguard_results")
+        else expect(await response.json()).toHaveProperty("safeguard_results")
+        expect(reviewer).toHaveBeenCalledTimes(1)
+        const { items } = await events()
+        expect(items).toHaveLength(2)
+        const main = items.find((event) => event.model === "main")
+        const review = items.find((event) => event.model === "reviewer")
+        expect(main).toMatchObject({
+          duration_ms: 350,
+          safeguard_duration_ms: 250,
+          first_token_ms: stream ? 50 : null,
+          output_tokens_per_second: stream ? 1000 : null,
+          request_outcome: "completed",
+          session_id: "conversation:agent",
+          root_session_id: "conversation",
+          user_agent: "claude-code-test",
+        })
+        expect(review).toMatchObject({
+          duration_ms: 250,
+          safeguard_duration_ms: null,
+          first_token_ms: null,
+          request_outcome: outcome,
+          session_id: "conversation:agent:safeguards",
+          root_session_id: "conversation",
+          user_agent: "claude-code-test",
+        })
+        expect(review?.request_id).toBeString()
+        expect(review?.request_id).not.toBe(main?.request_id)
+      } finally {
+        reviewer.mockRestore()
+        settings.mockRestore()
+        timeout.mockRestore()
+      }
+    },
+  )
+
+  test("ends an active safeguard wait on disconnect", () => {
+    const { timing, finish } = startRequestTiming()
+    now = 200
+    const endReview = timing.startSafeguard()
+    now = 450
+    finish("cancelled")
+    now = 700
+    endReview()
+    expect(timing).toMatchObject({
+      durationMs: 350,
+      safeguardDurationMs: 250,
+      outcome: "cancelled",
+    })
+  })
+
+  test.each([
     { type: "response.completed", named: true },
     { type: "response.failed", named: true },
     { type: "response.failed", named: false },
   ])("tracks actual Responses timing: %j", async ({ type, named }) => {
     const { createServer } = await import("~/server")
-    const { responsesHandlerDependencies } = await import(
-      "~/routes/responses/handler"
-    )
+    const { responsesHandlerDependencies } =
+      await import("~/routes/responses/handler")
     const original = { ...responsesHandlerDependencies }
-    responsesHandlerDependencies.resolveMappedModel = (model) => model
+    responsesHandlerDependencies.resolveMappedModelTargets = (model) => [model]
     responsesHandlerDependencies.findEndpointModel = (id) => ({
       id,
       name: id,
@@ -651,6 +807,7 @@ describe("persisted request timing", () => {
       request_id: null,
       first_token_ms: null,
       duration_ms: null,
+      safeguard_duration_ms: null,
       output_tokens_per_second: null,
     })
     completed("new", 100, 1100, 50)
@@ -690,7 +847,167 @@ describe("persisted request timing", () => {
   })
 })
 
+describe("Codex Fast usage recording", () => {
+  test.each(["json", "stream", "interrupted", "first-error"] as const)(
+    "records usage and session for a %s Fast response",
+    async (mode) => {
+      const {
+        handleProviderResponsesForProvider,
+        providerResponsesHandlerDependencies,
+      } = await import("~/routes/provider/responses/handler")
+      const { codexResponsesDependencies } =
+        await import("~/services/codex/create-responses")
+      const originalState = { ...state }
+      const plan = Promise.withResolvers<Response>()
+      const stream = mode !== "json"
+      const tier = stream ? "priority" : "fast"
+      const accountId = `codex-fast-${mode}`
+      state.codexAccountId = accountId
+      state.codexAccessToken = "fast-test-token"
+      const resolver = spyOn(
+        providerResponsesHandlerDependencies,
+        "resolveProviderConfig",
+      ).mockResolvedValue({
+        name: "codex",
+        type: "openai-responses",
+        authType: "oauth2",
+        apiKey: "fast-test-token",
+        baseUrl: "https://codex.example/backend-api",
+        models: { "gpt-6.2-sol": { pricing: { input: 1, output: 2 } } },
+      })
+      const transport = spyOn(
+        codexResponsesDependencies,
+        "isResponsesApiWebSocketEnabled",
+      ).mockReturnValue(false)
+      const result = {
+        id: "resp-fast",
+        service_tier: "default",
+        status: "completed",
+        usage: { input_tokens: 100, output_tokens: 20 },
+      }
+      const event =
+        mode === "first-error" ?
+          { type: "error", status_code: 429, message: "Codex quota exceeded" }
+        : mode === "interrupted" ?
+          { type: "response.created", response: { id: result.id } }
+        : { type: "response.completed", response: result }
+      const fetcher = spyOn(globalThis, "fetch")
+        .mockReturnValueOnce(plan.promise)
+        .mockResolvedValueOnce(
+          stream ?
+            new Response(`data: ${JSON.stringify(event)}\n\n`, {
+              headers: { "content-type": "text/event-stream" },
+            })
+          : Response.json(result),
+        )
+
+      try {
+        const rootSessionId = "codex-fast-root-session"
+        const sessions: Array<string | null> = []
+        const ends: Array<GatewayPluginEvents["request.end"]> = []
+        const plugin = new GatewayPlugins(5000)
+        plugins.push(plugin)
+        await plugin.register("codex-fast", ({ on }) => {
+          on("request.session", (event) => {
+            sessions.push(event.sessionId)
+          })
+          on("request.end", (event) => {
+            ends.push(event)
+          })
+        })
+        const server = app(plugin)
+        server.post("/codex/v1/responses", (c) =>
+          handleProviderResponsesForProvider(c, {
+            provider: "codex",
+            payload: { model: "gpt-6.2-sol", service_tier: tier, stream },
+          }),
+        )
+        if (!stream) plan.resolve(Response.json({ plan_type: "ent26" }))
+        const response = await server.request("/codex/v1/responses", {
+          method: "POST",
+          headers: { "session-id": rootSessionId },
+        })
+        if (mode === "stream") {
+          await plugin.flush()
+          expect(sessions).toEqual([rootSessionId])
+          state.codexAccountId = "switched-account"
+          plan.resolve(Response.json({ plan_type: "ent26" }))
+        }
+        expect(response.status).toBe(mode === "first-error" ? 429 : 200)
+        const responseText = response.text()
+        const body =
+          mode === "interrupted" ?
+            await Promise.race([responseText, Bun.sleep(500).then(() => "")])
+          : await responseText
+        if (mode === "interrupted") expect(body).toContain("response.failed")
+        else if (mode === "first-error")
+          expect(body).toContain("Codex quota exceeded")
+        else expect(body).toContain("resp-fast")
+
+        await plugin.flush()
+        expect(sessions).toEqual([rootSessionId])
+        const failed = mode === "first-error" || mode === "interrupted"
+        expect(ends[0]).toMatchObject({
+          sessionId: rootSessionId,
+          outcome: failed ? "error" : "completed",
+        })
+        expect(fetcher).toHaveBeenCalledTimes(2)
+        const [url, init] = fetcher.mock.calls[1]
+        expect(url).toBe("https://codex.example/backend-api/codex/responses")
+        expect(new Headers(init?.headers).get("chatgpt-account-id")).toBe(
+          accountId,
+        )
+        expect(init?.body).toContain(`"service_tier":"${tier}"`)
+        const { items } = await events()
+        if (failed) expect(items).toHaveLength(0)
+        else
+          expect(items[0]).toMatchObject({
+            provider_name: "codex",
+            request_outcome: "completed",
+            cost: { total_cost_nanos: 140_000 },
+          })
+      } finally {
+        plan.resolve(Response.json({ plan_type: "ent26" }))
+        resolver.mockRestore()
+        transport.mockRestore()
+        fetcher.mockRestore()
+        Object.assign(state, {
+          codexAccessToken: originalState.codexAccessToken,
+          codexAccountId: originalState.codexAccountId,
+        })
+      }
+    },
+  )
+})
+
 describe("model timing aggregation", () => {
+  test("deducts review time once per request and excludes nonpositive generation time", async () => {
+    completed("plain", 100, 1100, 100)
+    completed("single", 100, 4100, 60, "test-model", "completed", 2000)
+    completed("split", 100, 1600, 20, "test-model", "completed", 500)
+    completed("split", 100, 1600, 40, "test-model", "completed", 500)
+    completed("zero", 100, 1100, 1000, "test-model", "completed", 1000)
+    completed("negative", 100, 1100, 1000, "test-model", "completed", 1001)
+    const rows = (await events()).items
+    expect(rows.find((row) => row.request_id === "single")).toMatchObject({
+      duration_ms: 4100,
+      safeguard_duration_ms: 2000,
+      output_tokens_per_second: 30,
+    })
+    expect(
+      rows.filter((row) => row.output_tokens_per_second !== null),
+    ).toHaveLength(2)
+    const expected = {
+      average_first_token_ms: 100,
+      output_tokens_per_second: 55, // (100 + 60 + 20 + 40) / (1 + 2 + 1)
+      output_tokens: 2220,
+    }
+    expect((await summary()).byModel[0]).toMatchObject(expected)
+    const daily = await getTokenUsageDailySummary("today")
+    expect(daily.byModel[0]).toMatchObject(expected)
+    expect(daily.days[0].byModel[0]).toMatchObject(expected)
+  })
+
   test("period and daily buckets exclude partial cross-boundary usage without changing token totals", async () => {
     setSystemTime(new Date(2026, 9, 24, 23, 59, 59))
     completed("cross-day", 100, 1100, 20)

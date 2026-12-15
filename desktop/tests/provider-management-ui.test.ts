@@ -17,12 +17,17 @@ import type {
   TokenUsagePeriod,
   TokenUsageSessionsPage,
   TokenUsageSummary,
-} from '../src/types/ipc'
+} from '../shared/types/ipc'
 
 const fixture: ProviderManagementConfig = {
   configPath: 'config.json',
   providers: [
-    { name: 'dashscope', type: 'openai-compatible', enabled: true },
+    {
+      name: 'dashscope',
+      type: 'openai-compatible',
+      enabled: true,
+      apiKeyStrategy: 'failover',
+    },
     {
       name: 'codex',
       type: 'openai-responses',
@@ -40,6 +45,9 @@ let saveConfig: ReturnType<
     (input: ProviderManagementUpdate) => Promise<ProviderManagementConfig>
   >
 >
+let deleteConfig: ReturnType<
+  typeof mock<(name: string) => Promise<ProviderManagementConfig>>
+>
 let getModelOptions: ReturnType<
   typeof mock<() => Promise<ProviderModelOptions>>
 >
@@ -50,6 +58,12 @@ beforeEach(async () => {
   ;({ win, root, container, cleanup: cleanupDom } = await createTestDom())
   getConfig = mock(() => Promise.resolve(structuredClone(fixture)))
   saveConfig = mock(() => Promise.resolve(structuredClone(fixture)))
+  deleteConfig = mock((name: string) =>
+    Promise.resolve({
+      ...fixture,
+      providers: fixture.providers.filter((provider) => provider.name !== name),
+    }),
+  )
   getModelOptions = mock(() =>
     Promise.resolve({
       dashscope: ['qwen-plus', 'qwen-coder'],
@@ -64,6 +78,7 @@ beforeEach(async () => {
     value: {
       getProviderManagementConfig: getConfig,
       saveProviderManagementConfig: saveConfig,
+      deleteProviderManagementConfig: deleteConfig,
       getProviderModelOptions: getModelOptions,
       fetchModels,
       getAuthStatus: () => Promise.resolve({ success: true, mode: 'provider' }),
@@ -420,6 +435,114 @@ describe('provider management UI', () => {
     expect(panel?.textContent).toContain('today-session-1')
     expect(panel?.textContent).not.toContain('cached-model')
   })
+
+  test('filters token usage by a provider credential alongside the time and API key selectors', async () => {
+    const selected = { provider: 'xai', credential: 'xai-subject' }
+    const summary = {
+      ...createTokenUsageSummary([]),
+      upstreamCredentials: [
+        selected,
+        { provider: 'azure', credential: 'azure-entra:id' },
+      ],
+    }
+    const fetchUsage = mock(() => Promise.resolve(summary))
+    const fetchDaily = mock(() => Promise.resolve({ ...summary, days: [] }))
+    const fetchEvents = mock((period: TokenUsagePeriod, page: number) =>
+      Promise.resolve({
+        period,
+        range: summary.range,
+        page,
+        page_size: 10,
+        total: 11,
+        total_pages: 2,
+        items: [
+          {
+            id: page,
+            created_at_ms: 0,
+            created_at_utc: '1970-01-01T00:00:00.000Z',
+            user_id: 'xai',
+            model: 'filtered-model',
+            session_id: 'session',
+            trace_id: 'trace',
+            input_tokens: 12,
+            output_tokens: 4,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+            duration_ms: null,
+            total_tokens: 16,
+            cost: null,
+            upstream_credential: selected.credential,
+          },
+        ],
+      }),
+    )
+    const fetchSessions = mock(() =>
+      Promise.resolve(createTokenUsageSessionsPage(summary)),
+    )
+    await renderTokenUsageDashboard(summary, {
+      fetchTokenUsage: fetchUsage,
+      fetchTokenUsageDaily: fetchDaily,
+      fetchTokenUsageEvents: fetchEvents,
+      fetchTokenUsageSessions: fetchSessions,
+      getManagedApiKeys: () =>
+        Promise.resolve([{ id: 'team', name: 'Team', key: 'fixture-key' }]),
+    })
+
+    const upstream = container.querySelector<HTMLSelectElement>(
+      'select[aria-label="Upstream credential"]',
+    )!
+    const apiKey = container.querySelector<HTMLSelectElement>(
+      'select[aria-label="API key"]',
+    )!
+    expect(upstream.parentElement?.parentElement).toBe(
+      apiKey.parentElement?.parentElement,
+    )
+    expect(
+      [...upstream.querySelectorAll('optgroup')].map((group) => group.label),
+    ).toEqual(['xai', 'azure'])
+    await act(async () => {
+      apiKey.value = 'team'
+      apiKey.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    await act(async () => {
+      upstream.value = upstream.options[1].value
+      upstream.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    expect(fetchUsage).toHaveBeenLastCalledWith('today', 'team', selected)
+    expect(fetchDaily).toHaveBeenLastCalledWith('today', 'team', selected)
+    expect(fetchEvents).toHaveBeenLastCalledWith(
+      'today',
+      1,
+      10,
+      'team',
+      selected,
+    )
+    expect(fetchSessions).toHaveBeenLastCalledWith(
+      'today',
+      1,
+      5,
+      'team',
+      selected,
+    )
+    const modelCell = container.querySelector('td[title="filtered-model"]')
+    expect(modelCell?.previousElementSibling?.textContent).toContain(
+      selected.credential,
+    )
+    await act(async () => button('Next').click())
+    expect(fetchEvents).toHaveBeenLastCalledWith(
+      'today',
+      2,
+      10,
+      'team',
+      selected,
+    )
+    await act(async () => {
+      upstream.value = ''
+      upstream.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    expect(fetchUsage).toHaveBeenLastCalledWith('today', 'team')
+  })
+
   test('falls back to a single cost metric when no costs are recorded', async () => {
     await renderTokenUsageDashboard(createTokenUsageSummary([]))
 
@@ -1264,6 +1387,357 @@ describe('provider management UI', () => {
     ).toEqual(['codex'])
     expect(container.querySelector('h3')?.textContent).toBe('codex')
     expect(container.textContent).not.toContain('github-copilot')
+  })
+
+  test.each(['session-balanced', 'client-key-balanced'] as const)(
+    'saves the %s key strategy and retains it across provider switches',
+    async (strategy) => {
+      saveConfig.mockImplementation((input) =>
+        Promise.resolve({
+          ...fixture,
+          providers: fixture.providers.map((provider) => ({
+            ...provider,
+            apiKeyStrategy:
+              input.providers?.[provider.name]?.apiKeyStrategy
+              ?? provider.apiKeyStrategy,
+          })),
+        }),
+      )
+      await render({ serverRunning: true })
+
+      const select = () => container.querySelector<HTMLSelectElement>('select')
+      expect(select()?.value).toBe('failover')
+      expect(select()?.labels?.[0]?.textContent).toBe(
+        'Upstream API key strategy',
+      )
+      await act(async () => {
+        select()!.value = strategy
+        select()!.dispatchEvent(new Event('change', { bubbles: true }))
+      })
+      await act(async () => {
+        container
+          .querySelector<HTMLButtonElement>('nav button[aria-label="codex"]')!
+          .click()
+      })
+      expect(select()).toBeNull()
+      await act(async () => {
+        container
+          .querySelector<HTMLButtonElement>(
+            'nav button[aria-label="dashscope"]',
+          )!
+          .click()
+      })
+      expect(select()?.value).toBe(strategy)
+      await act(async () => button('Save').click())
+      expect(saveConfig).toHaveBeenNthCalledWith(1, {
+        providers: { dashscope: { apiKeyStrategy: strategy } },
+      })
+      expect(select()?.value).toBe(strategy)
+
+      await act(async () => {
+        select()!.value = 'failover'
+        select()!.dispatchEvent(new Event('change', { bubbles: true }))
+      })
+      await act(async () => button('Save').click())
+      expect(saveConfig).toHaveBeenNthCalledWith(2, {
+        providers: { dashscope: { apiKeyStrategy: 'failover' } },
+      })
+    },
+  )
+
+  test.each(['session-balanced', 'client-key-balanced'] as const)(
+    'saves the %s OAuth account strategy and retains it across provider switches',
+    async (strategy) => {
+      const oauthFixture: ProviderManagementConfig = {
+        configPath: 'config.json',
+        providers: [
+          {
+            name: 'github-copilot',
+            type: 'github-copilot',
+            enabled: true,
+            accountStrategy: 'default',
+          },
+          {
+            name: 'codex',
+            type: 'openai-responses',
+            enabled: true,
+            accountStrategy: 'default',
+          },
+          {
+            name: 'azure',
+            type: 'openai-compatible',
+            enabled: true,
+          },
+        ],
+      }
+      getConfig.mockImplementation(() =>
+        Promise.resolve(structuredClone(oauthFixture)),
+      )
+      saveConfig.mockImplementation((input) =>
+        Promise.resolve({
+          ...oauthFixture,
+          providers: oauthFixture.providers.map((provider) => ({
+            ...provider,
+            accountStrategy:
+              input.providers?.[provider.name]?.accountStrategy
+              ?? provider.accountStrategy,
+          })),
+        }),
+      )
+      await render({ serverRunning: true })
+
+      const select = () => container.querySelector<HTMLSelectElement>('select')
+      expect(select()?.value).toBe('default')
+      expect(select()?.labels?.[0]?.textContent).toBe('Account strategy')
+      expect(
+        [...(select()?.options ?? [])].map((option) => [
+          option.value,
+          option.textContent,
+        ]),
+      ).toEqual([
+        ['default', 'Selected account'],
+        ['session-balanced', 'Balance by session'],
+        ['client-key-balanced', 'Balance by gateway key'],
+      ])
+
+      await act(async () => {
+        select()!.value = strategy
+        select()!.dispatchEvent(new Event('change', { bubbles: true }))
+      })
+      await act(async () => {
+        container
+          .querySelector<HTMLButtonElement>('nav button[aria-label="azure"]')!
+          .click()
+      })
+      expect(select()).toBeNull()
+      await act(async () => {
+        container
+          .querySelector<HTMLButtonElement>(
+            'nav button[aria-label="github-copilot"]',
+          )!
+          .click()
+      })
+      expect(select()?.value).toBe(strategy)
+      await act(async () => button('Save').click())
+      expect(saveConfig).toHaveBeenNthCalledWith(1, {
+        providers: { 'github-copilot': { accountStrategy: strategy } },
+      })
+      expect(select()?.value).toBe(strategy)
+
+      await act(async () => {
+        select()!.value = 'default'
+        select()!.dispatchEvent(new Event('change', { bubbles: true }))
+      })
+      await act(async () => button('Save').click())
+      expect(saveConfig).toHaveBeenNthCalledWith(2, {
+        providers: { 'github-copilot': { accountStrategy: 'default' } },
+      })
+    },
+  )
+
+  test('deletes a disabled provider only after second confirmation and enforces disabled/min-one guards', async () => {
+    const deleteFixture: ProviderManagementConfig = {
+      configPath: 'config.json',
+      revision: 'c'.repeat(64),
+      providers: [
+        {
+          name: 'dashscope',
+          type: 'openai-compatible',
+          enabled: true,
+          apiKeyStrategy: 'failover',
+        },
+        {
+          name: 'codex',
+          type: 'openai-responses',
+          enabled: false,
+          accountStrategy: 'default',
+          agentsModels: [],
+        },
+        {
+          name: 'github-copilot',
+          type: 'github-copilot',
+          enabled: false,
+          accountStrategy: 'default',
+          removable: false,
+        },
+      ],
+    }
+    getConfig.mockImplementation(() =>
+      Promise.resolve(structuredClone(deleteFixture)),
+    )
+    deleteConfig.mockImplementation((name) =>
+      Promise.resolve({
+        ...deleteFixture,
+        providers: deleteFixture.providers.filter(
+          (provider) => provider.name !== name,
+        ),
+      }),
+    )
+
+    await render({ serverRunning: true })
+
+    // Enabled provider cannot be deleted.
+    const deleteButton = (name: string) =>
+      container.querySelector<HTMLButtonElement>(
+        `button[aria-label="${name}: Delete"]`,
+      )!
+    expect(deleteButton('dashscope').disabled).toBe(true)
+    expect(deleteButton('dashscope').title).toBe(
+      'Disable this provider before deleting it.',
+    )
+
+    // Unsaved disable still requires saving before delete.
+    await act(async () => {
+      container
+        .querySelector<HTMLInputElement>(
+          'input[aria-label="dashscope: Enabled"]',
+        )!
+        .click()
+    })
+    expect(deleteButton('dashscope').disabled).toBe(true)
+    expect(deleteButton('dashscope').title).toBe(
+      'Save the disabled state before deleting this provider.',
+    )
+
+    // Externally managed disabled provider cannot be deleted.
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>(
+          'nav button[aria-label="github-copilot"]',
+        )!
+        .click()
+    })
+    expect(deleteButton('github-copilot').disabled).toBe(true)
+    expect(deleteButton('github-copilot').title).toBe(
+      'Configured via CLI or environment variable; cannot be deleted here.',
+    )
+
+    // Disabled OAuth provider can be deleted with confirmation (and warns about unsaved changes).
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('nav button[aria-label="codex"]')!
+        .click()
+    })
+    expect(deleteButton('codex').disabled).toBe(false)
+    await act(async () => deleteButton('codex').click())
+
+    const dialog = () => container.querySelector('[role="alertdialog"]')
+    expect(dialog()).not.toBeNull()
+    expect(dialog()?.textContent).toContain('saved local OAuth accounts')
+    expect(dialog()?.textContent).toContain(
+      'Unsaved changes on this page will be discarded.',
+    )
+
+    // Cancel via Cancel button does not delete.
+    await act(async () => button('Cancel').click())
+    expect(dialog()).toBeNull()
+    expect(deleteConfig).not.toHaveBeenCalled()
+
+    // Cancel via Escape does not delete.
+    await act(async () => deleteButton('codex').click())
+    expect(dialog()).not.toBeNull()
+    await act(async () => {
+      win.document.dispatchEvent(
+        new win.KeyboardEvent('keydown', { key: 'Escape' }),
+      )
+    })
+    expect(dialog()).toBeNull()
+    expect(deleteConfig).not.toHaveBeenCalled()
+
+    // Cancel via backdrop click does not delete.
+    await act(async () => deleteButton('codex').click())
+    await act(async () => {
+      ;(dialog()!.parentElement as HTMLElement).click()
+    })
+    expect(dialog()).toBeNull()
+    expect(deleteConfig).not.toHaveBeenCalled()
+
+    // Confirm delete removes the provider and shows status message.
+    await act(async () => deleteButton('codex').click())
+    await act(async () => button('Confirm delete').click())
+    expect(deleteConfig).toHaveBeenCalledWith('codex', deleteFixture.revision)
+    expect(dialog()).toBeNull()
+    expect(container.querySelector('[role="status"]')?.textContent).toBe(
+      'Deleted. The running server refreshed its configuration.',
+    )
+    expect(
+      [...container.querySelectorAll('nav button')].map((node) =>
+        node.getAttribute('aria-label'),
+      ),
+    ).toEqual(['dashscope', 'github-copilot'])
+  })
+
+  test('disables delete when only one provider remains', async () => {
+    const singleFixture: ProviderManagementConfig = {
+      configPath: 'config.json',
+      providers: [
+        {
+          name: 'dashscope',
+          type: 'openai-compatible',
+          enabled: false,
+          apiKeyStrategy: 'failover',
+        },
+      ],
+    }
+    getConfig.mockImplementation(() =>
+      Promise.resolve(structuredClone(singleFixture)),
+    )
+    await render({ serverRunning: false })
+    const singleDeleteBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="dashscope: Delete"]',
+    )!
+    expect(singleDeleteBtn.disabled).toBe(true)
+    expect(singleDeleteBtn.title).toBe(
+      'At least one provider must remain configured.',
+    )
+  })
+
+  test('shows API-key confirmation body, offline status, and surfaces delete errors', async () => {
+    const twoFixture: ProviderManagementConfig = {
+      configPath: 'config.json',
+      providers: [
+        {
+          name: 'dashscope',
+          type: 'openai-compatible',
+          enabled: false,
+          apiKeyStrategy: 'failover',
+        },
+        {
+          name: 'deepseek',
+          type: 'anthropic',
+          enabled: false,
+          apiKeyStrategy: 'failover',
+        },
+      ],
+    }
+    getConfig.mockImplementation(() =>
+      Promise.resolve(structuredClone(twoFixture)),
+    )
+    deleteConfig.mockRejectedValueOnce(new Error('Disk write failed'))
+    await render({ serverRunning: false })
+
+    const deleteBtn = () =>
+      container.querySelector<HTMLButtonElement>(
+        'button[aria-label="dashscope: Delete"]',
+      )!
+    await act(async () => deleteBtn().click())
+    expect(
+      container.querySelector('[role="alertdialog"]')?.textContent,
+    ).toContain('configuration and API keys')
+    await act(async () => button('Confirm delete').click())
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe(
+      'Disk write failed',
+    )
+
+    deleteConfig.mockResolvedValueOnce({
+      ...twoFixture,
+      providers: [twoFixture.providers[1]],
+    })
+    await act(async () => deleteBtn().click())
+    await act(async () => button('Confirm delete').click())
+    expect(container.querySelector('[role="status"]')?.textContent).toBe(
+      'Provider deleted.',
+    )
   })
 
   test('lists enabled providers before disabled ones', async () => {

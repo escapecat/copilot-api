@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeEach, expect, spyOn, test } from "bun:test"
 import { Hono } from "hono"
 
-import type { ResolvedProviderConfig } from "~/lib/config"
+import type { ResolvedProviderConfig } from "@copilot-api/runtime/config"
 import {
   GatewayPlugins,
   type GatewayPluginEvents,
@@ -10,7 +10,7 @@ import {
   requestEventsMiddleware,
   setPluginRequestModel,
 } from "~/lib/http/request-events"
-import { state } from "~/lib/state"
+import { state } from "@copilot-api/runtime/state"
 import { traceIdMiddleware } from "~/lib/http/trace"
 import { createChatCompletions } from "~/services/copilot/create-chat-completions"
 import { createMessages } from "~/services/copilot/create-messages"
@@ -289,7 +289,9 @@ test("publishes the actual model before the upstream responds, including failed 
 
 test("the real Responses handler records the mapped and normalized target, preserving the request alias", async () => {
   const { app, plugins, actuals, ends } = await createApp()
-  responsesHandlerDependencies.resolveMappedModel = () => "mapped-model"
+  responsesHandlerDependencies.resolveMappedModelTargets = () => [
+    "mapped-model",
+  ]
   responsesHandlerDependencies.findEndpointModel = () => ({
     id: target,
     name: target,
