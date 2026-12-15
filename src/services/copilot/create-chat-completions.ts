@@ -116,15 +116,18 @@ export const createChatCompletions = async (
   if (!runtime.copilotToken) throw new Error("Copilot token not found")
 
   payload = normalizeCopilotGeminiAssistantMessages(payload)
-  const budgeted = budgetCopilotChatCompletionsPayload(payload, {
-    maxRequestBytes: COPILOT_CHAT_COMPLETIONS_MAX_REQUEST_BYTES,
-    maxPromptImages: 50,
-  })
-  payload = budgeted.payload
-  if (budgeted.omitted > 0) {
-    consola.warn(
-      `Omitted ${budgeted.omitted} oldest historical image(s) from this Copilot Chat Completions request to fit the ${COPILOT_CHAT_COMPLETIONS_MAX_REQUEST_BYTES}-byte / 50-image limit; original history is unchanged`,
-    )
+  const useAttachmentUploads = getConfig().useCopilotChatImageUploads === true
+  if (!useAttachmentUploads && options.compactType !== COMPACT_REQUEST) {
+    const budgeted = budgetCopilotChatCompletionsPayload(payload, {
+      maxRequestBytes: COPILOT_CHAT_COMPLETIONS_MAX_REQUEST_BYTES,
+      maxPromptImages: 50,
+    })
+    payload = budgeted.payload
+    if (budgeted.omitted > 0) {
+      consola.warn(
+        `Omitted ${budgeted.omitted} oldest historical image(s) from this Copilot Chat Completions request to fit the ${COPILOT_CHAT_COMPLETIONS_MAX_REQUEST_BYTES}-byte / 50-image limit; original history is unchanged`,
+      )
+    }
   }
 
   const enableVision = payload.messages.some(
