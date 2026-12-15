@@ -1,19 +1,27 @@
-import { afterEach, describe, expect, spyOn, test } from "bun:test"
+import {
+  afterEach,
+  describe,
+  expect,
+  setSystemTime,
+  spyOn,
+  test,
+} from "bun:test"
 
 import * as providerResolver from "~/lib/providers/provider-resolver"
 import * as grokBuild from "~/lib/providers/grok-build"
-import * as xaiToken from "~/lib/auth/xai-token"
-import * as githubProvider from "~/lib/providers/github-copilot-provider"
-import { state } from "~/lib/state"
+import * as xaiToken from "@copilot-api/runtime/auth/xai-token"
+import * as githubProvider from "@copilot-api/runtime/providers/github-copilot-provider"
+import { state } from "@copilot-api/runtime/state"
 import * as subscriptionUsage from "~/services/subscription-usage"
 import {
+  getCodexSubscriptionPlanType,
   getSubscriptionUsage,
   normalizeCodexUsage,
   normalizeXaiUsage,
   normalizeCopilotUsage,
   normalizeOpencodeGoUsage,
 } from "~/services/subscription-usage"
-import * as copilotUsage from "~/services/github/get-copilot-usage"
+import * as copilotUsage from "@copilot-api/runtime/auth/github/get-copilot-usage"
 import { usageRoute } from "~/routes/usage/route"
 
 const initialState = { ...state }
@@ -22,6 +30,7 @@ afterEach(() => {
     if (!(key in initialState)) Reflect.deleteProperty(state, key)
   }
   Object.assign(state, initialState)
+  setSystemTime()
   // All spies in this file are scoped to one test.
   for (const restore of restores.splice(0).reverse()) restore()
 })
@@ -547,6 +556,91 @@ describe("subscription usage requests", () => {
     expect(init?.signal?.aborted).toBe(true)
   })
 
+  test("coalesces Fast plan lookups, scoped to the credentials of each request", async () => {
+    state.codexAccountId = "fast-ent26-workspace"
+    state.codexAccessToken = "fast-ent26-token"
+    const enterprise = Promise.withResolvers<Response>()
+    const fetcher = track(spyOn(globalThis, "fetch"))
+      .mockReturnValueOnce(enterprise.promise)
+      .mockResolvedValueOnce(Response.json({ plan_type: "plus" }))
+      .mockResolvedValueOnce(Response.json({ plan_type: "business" }))
+
+    const first = getCodexSubscriptionPlanType()
+    expect(getCodexSubscriptionPlanType()).toBe(first)
+    state.codexAccountId = "fast-plus-workspace"
+    expect(await getCodexSubscriptionPlanType()).toBe("plus")
+    state.codexAccessToken = "fast-new-token"
+    expect(await getCodexSubscriptionPlanType()).toBe("business")
+    enterprise.resolve(Response.json({ plan_type: "ent26" }))
+    expect(await first).toBe("ent26")
+    expect(await getCodexSubscriptionPlanType()).toBe("business")
+
+    expect(fetcher).toHaveBeenCalledTimes(3)
+    const [url, init] = fetcher.mock.calls[0]
+    expect(url).toBe("https://chatgpt.com/backend-api/wham/usage")
+    expect(new Headers(init?.headers).get("chatgpt-account-id")).toBe(
+      "fast-ent26-workspace",
+    )
+    expect(new Headers(init?.headers).get("authorization")).toBe(
+      "Bearer fast-ent26-token",
+    )
+  })
+
+  test("caches interleaved Codex accounts and backs off failures independently", async () => {
+    const primary = {
+      accountId: "balanced-primary",
+      accessToken: "primary-token",
+    }
+    const secondary = {
+      accountId: "balanced-secondary",
+      accessToken: "secondary-token",
+    }
+    const start = Date.now()
+    setSystemTime(start)
+    const fetcher = track(spyOn(globalThis, "fetch"))
+      .mockResolvedValueOnce(Response.json({ plan_type: "plus" }))
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(Response.json({ plan_type: "business" }))
+
+    const primaryPlan = getCodexSubscriptionPlanType(primary)
+    const secondaryPlan = getCodexSubscriptionPlanType(secondary)
+    expect(await primaryPlan).toBe("plus")
+    expect(await secondaryPlan).toBeUndefined()
+    expect(getCodexSubscriptionPlanType(primary)).toBe(primaryPlan)
+    expect(getCodexSubscriptionPlanType(secondary)).toBe(secondaryPlan)
+    expect(fetcher).toHaveBeenCalledTimes(2)
+
+    setSystemTime(start + 30_000)
+    expect(await getCodexSubscriptionPlanType(secondary)).toBe("business")
+    expect(getCodexSubscriptionPlanType(primary)).toBe(primaryPlan)
+    expect(fetcher).toHaveBeenCalledTimes(3)
+  })
+
+  test("retries failed Fast plan lookups and expires plan changes", async () => {
+    state.codexAccountId = undefined
+    state.codexAccessToken = undefined
+    const fetcher = track(spyOn(globalThis, "fetch"))
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(Response.json({ plan_type: "ent26" }))
+      .mockResolvedValueOnce(Response.json({ plan_type: "plus" }))
+    expect(await getCodexSubscriptionPlanType()).toBeUndefined()
+    expect(fetcher).not.toHaveBeenCalled()
+
+    state.codexAccountId = "fast-retry-workspace"
+    state.codexAccessToken = "fast-retry-token"
+    const start = Date.now()
+    setSystemTime(start)
+    expect(await getCodexSubscriptionPlanType()).toBeUndefined()
+    expect(await getCodexSubscriptionPlanType()).toBeUndefined()
+    expect(fetcher).toHaveBeenCalledTimes(1)
+
+    setSystemTime(start + 30_000)
+    expect(await getCodexSubscriptionPlanType()).toBe("ent26")
+    setSystemTime(start + 6 * 60_000)
+    expect(await getCodexSubscriptionPlanType()).toBe("plus")
+    expect(fetcher).toHaveBeenCalledTimes(3)
+  })
+
   test("xAI matches the Grok Build billing endpoint, version, and account headers", async () => {
     mockProvider("xai")
     track(spyOn(xaiToken, "readXaiCredentials")).mockResolvedValue({
@@ -650,10 +744,22 @@ describe("subscription usage HTTP routes", () => {
     const failed = await usageRoute.request("/codex")
     expect(failed.status).toBe(502)
     expect(await failed.text()).not.toContain("private-upstream-body")
-    track(spyOn(copilotUsage, "getCopilotUsage")).mockResolvedValue({
+    const copilotSpy = track(spyOn(copilotUsage, "getCopilotUsage"))
+    copilotSpy.mockResolvedValue({
       copilot_plan: "individual",
     } as Awaited<ReturnType<typeof copilotUsage.getCopilotUsage>>)
     const copilot = await usageRoute.request("/")
+    expect(copilot.status).toBe(200)
+    expect(copilot.headers.get("cache-control")).toBe("no-store")
     expect(await copilot.json()).toEqual({ copilot_plan: "individual" })
+    expect(copilotSpy.mock.calls.at(-1)?.[1]).toBeInstanceOf(AbortSignal)
+
+    copilotSpy.mockRejectedValue(new Error("github-503"))
+    const copilotFailed = await usageRoute.request("/")
+    expect(copilotFailed.status).toBe(502)
+    expect(copilotFailed.headers.get("cache-control")).toBe("no-store")
+    expect(await copilotFailed.json()).toEqual({
+      error: "Failed to fetch Copilot usage",
+    })
   })
 })

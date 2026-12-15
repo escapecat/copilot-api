@@ -6,7 +6,7 @@ import { mkdtempSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
 
-import type { ResolvedProviderConfig } from "~/lib/config"
+import type { ResolvedProviderConfig } from "@copilot-api/runtime/config"
 import type { RequestContext } from "~/lib/http/request-context"
 import type { ChatCompletionChunk } from "~/lib/types/chat-completions"
 import type {
@@ -29,23 +29,19 @@ process.env.COPILOT_API_HOME = mkdtempSync(
 process.env.COPILOT_API_SQLITE_DB_PATH = ":memory:"
 
 const { createServer } = await import("~/server")
-const { state } = await import("~/lib/state")
+const { state } = await import("@copilot-api/runtime/state")
 const { requestContext } = await import("~/lib/http/request-context")
 const { GatewayPlugins } = await import("~/lib/plugins/gateway-plugins")
-const { messagesApiFlowDependencies } = await import(
-  "~/routes/messages/api-flows"
-)
-const { webSearchFlowDependencies } = await import(
-  "~/routes/messages/web-search/fulfill"
-)
+const { messagesApiFlowDependencies } =
+  await import("~/routes/messages/api-flows")
+const { webSearchFlowDependencies } =
+  await import("~/routes/messages/web-search/fulfill")
 const { encodeAntigravitySignatures, encodeAntigravityToolCallSignature } =
   await import("~/routes/google/antigravity-signatures")
-const { googleHandlerDependencies, parseGoogleModelActionPath } = await import(
-  "~/routes/google/handler"
-)
-const { closeUsageStore, getTokenUsageEventsPage } = await import(
-  "~/lib/token-usage"
-)
+const { googleHandlerDependencies, parseGoogleModelActionPath } =
+  await import("~/routes/google/handler")
+const { closeUsageStore, getTokenUsageEventsPage } =
+  await import("~/lib/token-usage")
 
 const originalCreateChatCompletions =
   messagesApiFlowDependencies.createChatCompletions
@@ -515,6 +511,113 @@ describe("Google Gemini /v1beta/models integration via Messages API", () => {
     ).toBe(true)
   })
 
+  test("end-to-end multi-turn SSE round-trip preserves finish-chunk reasoning_opaque as Gemini thoughtSignature for plain-text replies", async () => {
+    const app = createServer()
+    const opaqueToken = Buffer.from("gemini-4-argon-plain-text-sig").toString(
+      "base64",
+    )
+
+    // Turn 1: Copilot streams text first and sends reasoning_opaque only in the finish chunk.
+    createChatCompletions.mockImplementationOnce(() =>
+      Promise.resolve(
+        streamEvents([
+          makeOpenAIChunk({ role: "assistant", content: "Pong!" }),
+          makeOpenAIChunk(
+            { content: null, reasoning_opaque: opaqueToken },
+            {
+              finishReason: "stop",
+              usage: {
+                prompt_tokens: 20,
+                completion_tokens: 4,
+                total_tokens: 24,
+              },
+            },
+          ),
+          { data: "[DONE]" },
+        ]),
+      ),
+    )
+
+    const turn1Res = await app.request(
+      "/v1beta/models/gemini-4-argon:streamGenerateContent?alt=sse",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "user-agent":
+            "antigravity/cli/1.5.15 (aidev_client; auth_method=gateway)",
+        },
+        body: JSON.stringify({
+          contents: [{ role: "user", parts: [{ text: "Say pong" }] }],
+        }),
+      },
+    )
+
+    expect(turn1Res.status).toBe(200)
+    expect(turn1Res.headers.get("content-type")).toContain("text/event-stream")
+    const turn1Events = parseSseDataEvents(await turn1Res.text())
+    const allParts = turn1Events.flatMap(
+      (event) => event.candidates?.[0]?.content?.parts ?? [],
+    )
+    expect(allParts).toEqual([
+      { text: "Pong!" },
+      { text: "", thoughtSignature: opaqueToken },
+    ])
+    expect(turn1Events.at(-1)?.candidates?.[0]?.finishReason).toBe("STOP")
+
+    // Turn 2: Gemini REST client replays the text and trailing thoughtSignature back to Copilot.
+    createChatCompletions.mockImplementationOnce((payload) => {
+      const assistantMsg = payload.messages.find((m) => m.role === "assistant")
+      expect(assistantMsg?.content).toBe("Pong!")
+      expect(assistantMsg?.reasoning_opaque).toBe(opaqueToken)
+
+      return Promise.resolve({
+        id: "chatcmpl-plain-turn2",
+        object: "chat.completion" as const,
+        created: 0,
+        model: "gemini-4-argon",
+        choices: [
+          {
+            index: 0,
+            message: { role: "assistant" as const, content: "Pong again!" },
+            logprobs: null,
+            finish_reason: "stop" as const,
+          },
+        ],
+        usage: {
+          prompt_tokens: 30,
+          completion_tokens: 5,
+          total_tokens: 35,
+        },
+      })
+    })
+
+    const turn2Res = await app.request(
+      "/v1beta/models/gemini-4-argon:generateContent",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "user-agent":
+            "antigravity/cli/1.5.15 (aidev_client; auth_method=gateway)",
+        },
+        body: JSON.stringify({
+          contents: [
+            { role: "user", parts: [{ text: "Say pong" }] },
+            { role: "model", parts: allParts },
+            { role: "user", parts: [{ text: "Again" }] },
+          ],
+        }),
+      },
+    )
+
+    expect(turn2Res.status).toBe(200)
+    const turn2Body = (await turn2Res.json()) as GoogleGenerateContentResponse
+    expect(turn2Body.candidates?.[0]?.content?.parts).toEqual([
+      { text: "Pong again!" },
+    ])
+  })
+
   test("returns JSON array for :streamGenerateContent without alt=sse", async () => {
     const app = createServer()
     createChatCompletions.mockImplementationOnce(() =>
@@ -945,6 +1048,120 @@ describe("Google Gemini /v1beta/models integration via Messages API", () => {
       temperature: 0.7,
       thinkingConfig: { includeThoughts: true, thinkingLevel: "XHIGH" },
     })
+  })
+
+  test("discovers a mapped model in /v1beta/models and balances its media and effort variant by session", async () => {
+    const {
+      invalidateConfigCache,
+      readEditableConfigFromDisk,
+      writeConfigToDisk,
+    } = await import("@copilot-api/runtime/config")
+    const previousConfig = readEditableConfigFromDisk()
+    state.models = {
+      object: "list",
+      data: [
+        {
+          id: "claude-sonnet-4.6",
+          name: "Claude Sonnet 4.6",
+          object: "model",
+          vendor: "anthropic",
+          version: "test",
+          preview: false,
+          model_picker_enabled: true,
+          capabilities: {
+            family: "claude",
+            object: "model_capabilities",
+            tokenizer: "o200k_base",
+            type: "chat",
+            limits: {
+              max_context_window_tokens: 200_000,
+              max_prompt_tokens: 180_000,
+              max_output_tokens: 32_000,
+              vision: {
+                supported_media_types: ["image/png", "application/pdf"],
+              },
+            },
+            supports: {
+              reasoning_effort: ["low", "high"],
+              vision: true,
+            },
+          },
+        },
+      ],
+    }
+    const models = state.models.data
+    models.push({
+      ...models[0],
+      id: "claude-sonnet-4.5",
+      name: "Claude Sonnet 4.5",
+    })
+    const handleCompletion = mock<typeof originalHandleCompletionPayload>(
+      (_context, payload) =>
+        Promise.resolve(
+          Response.json({
+            id: "msg_mapped",
+            type: "message",
+            role: "assistant",
+            model: payload.model,
+            content: [{ type: "text", text: "ok" }],
+            stop_reason: "end_turn",
+            usage: { input_tokens: 1, output_tokens: 1 },
+          }),
+        ),
+    )
+    googleHandlerDependencies.handleCompletionPayload = handleCompletion
+    writeConfigToDisk({
+      ...previousConfig,
+      modelMappings: {
+        ...previousConfig.modelMappings,
+        "team-sonnet": ["claude-sonnet-4.6", "claude-sonnet-4.5"],
+      },
+      listedModelMappings: [],
+      modelMappingStrategies: {
+        ...previousConfig.modelMappingStrategies,
+        "team-sonnet": "session-balanced",
+      },
+    })
+    invalidateConfigCache()
+    try {
+      const app = createServer()
+      const listResponse = await app.request("/v1beta/models", {
+        headers: antigravityHeaders,
+      })
+      expect(listResponse.status).toBe(200)
+      const catalog = (await listResponse.json()) as GoogleModelsResponse
+      expect(catalog.models?.map(({ name }) => name)).not.toContain(
+        "models/my-gemini-team-sonnet-high",
+      )
+
+      for (const sessionId of ["session-0", "session-2"]) {
+        const generateResponse = await app.request(
+          "/v1beta/models/my-gemini-team-sonnet-high:generateContent",
+          {
+            method: "POST",
+            headers: {
+              ...antigravityHeaders,
+              "content-type": "application/json",
+              "x-root-session-id": sessionId,
+            },
+            body: JSON.stringify({
+              contents: [{ role: "user", parts: [{ text: "hi" }] }],
+            }),
+          },
+        )
+        expect(generateResponse.status).toBe(200)
+        await generateResponse.json()
+      }
+      expect(
+        handleCompletion.mock.calls.map(([, payload]) => payload),
+      ).toMatchObject([
+        { model: "claude-sonnet-4.5", output_config: { effort: "high" } },
+        { model: "claude-sonnet-4.6", output_config: { effort: "high" } },
+      ])
+    } finally {
+      writeConfigToDisk(previousConfig)
+      invalidateConfigCache()
+    }
   })
 
   test.each([
@@ -2574,8 +2791,7 @@ describe("Google Gemini /v1beta/models integration via Messages API", () => {
       })
       expect(turn1.status).toBe(200)
       const turn1Body = (await turn1.json()) as
-        | GoogleGenerateContentResponse
-        | Array<GoogleGenerateContentResponse>
+        GoogleGenerateContentResponse | Array<GoogleGenerateContentResponse>
       const responseItems = Array.isArray(turn1Body) ? turn1Body : [turn1Body]
       const parts = responseItems.flatMap(
         (chunk) => chunk.candidates?.[0]?.content?.parts ?? [],
@@ -3516,6 +3732,93 @@ describe("Google Gemini /v1beta/models integration via Messages API", () => {
       ])
     } finally {
       await plugins.close()
+    }
+  })
+
+  test("deduplicates concurrent model alias catalog refreshes and recovers after failure", async () => {
+    const app = createServer()
+    const alias = "codex/my-gemini-gpt-6.2-astra"
+    const started = Promise.withResolvers<void>()
+    const deferred =
+      Promise.withResolvers<
+        Awaited<
+          ReturnType<typeof googleHandlerDependencies.getAggregatedModels>
+        >
+      >()
+    let aggregateCalls = 0
+    googleHandlerDependencies.getAggregatedModels = mock(() => {
+      aggregateCalls += 1
+      if (aggregateCalls === 1) {
+        return Promise.reject(new Error("temporary upstream error"))
+      }
+      started.resolve()
+      return deferred.promise
+    })
+    googleHandlerDependencies.handleCompletionPayload = mock(() =>
+      Promise.resolve(
+        Response.json({
+          id: "msg_sf",
+          type: "message",
+          role: "assistant",
+          model: "codex/gpt-6.2-astra",
+          content: [{ type: "text", text: "ok" }],
+          stop_reason: "end_turn",
+          stop_sequence: null,
+          usage: { input_tokens: 2, output_tokens: 1 },
+        }),
+      ),
+    )
+
+    // Force catalog invalidation by assigning a fresh state.models reference.
+    const prevModels = state.models
+    state.models = { object: "list", data: [] }
+
+    try {
+      const requestInit = {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          contents: [{ role: "user", parts: [{ text: "hi" }] }],
+        }),
+      }
+
+      // First attempt fails and clears in-flight tracking so later callers retry.
+      const failed = await app.request(
+        `/v1beta/models/${alias}-high:generateContent`,
+        requestInit,
+      )
+      expect(failed.status).toBe(500)
+      expect(aggregateCalls).toBe(1)
+
+      // Concurrent requests share the same in-flight refresh.
+      const req1 = app.request(
+        `/v1beta/models/${alias}-high:generateContent`,
+        requestInit,
+      )
+      const req2 = app.request(
+        `/v1beta/models/${alias}-low:generateContent`,
+        requestInit,
+      )
+      await started.promise
+      expect(aggregateCalls).toBe(2)
+
+      deferred.resolve([
+        {
+          id: "codex/gpt-6.2-astra",
+          object: "model",
+          owned_by: "codex",
+          display_name: "GPT 6.2 Astra",
+          input_modalities: ["text", "image"],
+          reasoning_efforts: ["low", "high"],
+        },
+      ])
+
+      const [res1, res2] = await Promise.all([req1, req2])
+      expect(res1.status).toBe(200)
+      expect(res2.status).toBe(200)
+      expect(aggregateCalls).toBe(2)
+    } finally {
+      state.models = prevModels
     }
   })
 })

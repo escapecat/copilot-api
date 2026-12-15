@@ -24,14 +24,7 @@ jobs:
         with:
           bun-version: "1.4.4"
 
-      - name: Install root dependencies
-        run: bun install --frozen-lockfile
-
-      - name: Build server
-        run: bun run build:desktop
-
-      - name: Install desktop dependencies
-        working-directory: desktop
+      - name: Install workspace dependencies
         run: bun install --frozen-lockfile
 
       - name: Typecheck desktop
@@ -60,6 +53,7 @@ jobs:
             desktop/release/*.dmg.blockmap
             desktop/release/latest-mac.yml
           if-no-files-found: error
+          retention-days: 1
 
   # ─── Windows ─────────────────────────────────────────────────────────────
   build-win:
@@ -76,14 +70,7 @@ jobs:
         with:
           bun-version: "1.4.4"
 
-      - name: Install root dependencies
-        run: bun install --frozen-lockfile
-
-      - name: Build server
-        run: bun run build:desktop
-
-      - name: Install desktop dependencies
-        working-directory: desktop
+      - name: Install workspace dependencies
         run: bun install --frozen-lockfile
 
       - name: Typecheck desktop
@@ -112,6 +99,7 @@ jobs:
             desktop/release/*.blockmap
             desktop/release/latest.yml
           if-no-files-found: error
+          retention-days: 1
 
   # ─── Linux (x64) ────────────────────────────────────────────────────────
   build-linux-x64:
@@ -128,14 +116,7 @@ jobs:
         with:
           bun-version: "1.4.4"
 
-      - name: Install root dependencies
-        run: bun install --frozen-lockfile
-
-      - name: Build server
-        run: bun run build:desktop
-
-      - name: Install desktop dependencies
-        working-directory: desktop
+      - name: Install workspace dependencies
         run: bun install --frozen-lockfile
 
       - name: Typecheck desktop
@@ -157,6 +138,7 @@ jobs:
             desktop/release/*.AppImage
             desktop/release/latest-linux.yml
           if-no-files-found: error
+          retention-days: 1
 
   # ─── Upload all artifacts to the GitHub Release ──────────────────────────
   release-upload:

@@ -1,62 +1,82 @@
 name: CI
 
+permissions:
+  contents: read
+
 on:
   push:
-    branches: [ "main", "dev" ]
+    branches: ["main", "dev"]
   pull_request:
     types: [opened, synchronize, reopened]
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  lint-gateway:
+    name: Lint (gateway)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-workspace
+
+      - name: Run gateway linter
+        run: bun run lint
+
+  lint-desktop:
+    name: Lint (desktop)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-workspace
+
+      - name: Run desktop linter
+        run: bun run lint:desktop
+
+  typecheck-build:
+    name: Typecheck & Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-workspace
+
+      - name: Run type checks
+        run: bun run typecheck:all
+
+      - name: Build
+        run: bun run build
+
   test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22.23.4"
+      - uses: ./.github/actions/setup-workspace
 
       - name: Verify Node sqlite support
         run: node -e "import('node:sqlite').then(() => console.log('node:sqlite ok')).catch((error) => { console.error(error); process.exit(1) })"
 
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: "1.4.4"
-
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-
-      - name: Install desktop dependencies
-        working-directory: desktop
-        run: bun install --frozen-lockfile
-
-      - name: Run linter
-        run: bun run lint:all
-
-      - name: Run type check
-        run: bun run typecheck
-
-      - name: Run desktop type check
-        working-directory: desktop
-        run: bun run typecheck
+      - name: Run tests
+        run: bun run test:full > "$RUNNER_TEMP/ci-validation.log" 2>&1
 
       - name: Build with the frozen development toolchain
         run: bun run build
 
-      - name: Install the locked consumer graph for runtime tests
-        run: |
-          lock_dir=$(mktemp -d "$RUNNER_TEMP/consumer-lock.XXXXXX")
-          cp package.json "$lock_dir/package.json"
-          (cd "$lock_dir" && npm install --package-lock-only --ignore-scripts --include=optional --no-audit --no-fund --legacy-peer-deps && npm shrinkwrap --ignore-scripts)
-          cp "$lock_dir/npm-shrinkwrap.json" npm-shrinkwrap.json
-          npm ci --ignore-scripts --include=optional --no-audit --no-fund --legacy-peer-deps
-
-      - name: Run tests
-        run: bun test --isolate tests desktop/tests plugin > "$RUNNER_TEMP/ci-validation.log" 2>&1
-
       - name: Verify the actual offline global consumer and portable runtime closure
         run: |
-          npm ci --omit=dev --ignore-scripts --include=optional --no-audit --no-fund
+          set -euo pipefail
+          lock_dir=$(mktemp -d "$RUNNER_TEMP/consumer-lock.XXXXXX")
+          node -e '
+            const fs = require("fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            delete pkg.devDependencies;
+            delete pkg.workspaces;
+            fs.writeFileSync(process.argv[1], JSON.stringify(pkg, null, 2) + "\n");
+          ' "$lock_dir/package.json"
+          (cd "$lock_dir" && npm install --package-lock-only --ignore-scripts --include=optional --no-audit --no-fund && npm shrinkwrap --ignore-scripts && npm ci --omit=dev --ignore-scripts --include=optional --no-audit --no-fund)
+          cp "$lock_dir/npm-shrinkwrap.json" npm-shrinkwrap.json
+          rm -rf node_modules
+          mv "$lock_dir/node_modules" node_modules
           node scripts/gc2cc-bundle-runtime.ts
 
       - uses: actions/upload-artifact@v4

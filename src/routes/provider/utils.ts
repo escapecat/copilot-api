@@ -1,7 +1,10 @@
 import type { Context } from "hono"
 
-import { getProviderModelConfig } from "~/lib/catalog/provider-model-catalog"
-import type { ModelConfig, ResolvedProviderConfig } from "~/lib/config"
+import { getProviderModelConfig } from "@copilot-api/runtime/catalog/provider-model-catalog"
+import type {
+  ModelConfig,
+  ResolvedProviderConfig,
+} from "@copilot-api/runtime/config"
 import {
   resolveSupportedReasoningEffort,
   type ResponsesReasoningEffort,
@@ -9,14 +12,20 @@ import {
 import type { ResponsesPayload } from "~/lib/types/responses"
 import { createProviderProxyResponseHeaders } from "~/services/providers/provider-proxy"
 
+export const buildForwardedProviderResponseHeaders = (
+  upstreamHeaders: Headers,
+): Headers => {
+  const headers = createProviderProxyResponseHeaders(upstreamHeaders)
+  headers.delete("set-cookie")
+  headers.delete("x-models-etag")
+  return headers
+}
+
 export const forwardProviderResponseHeaders = (
   c: Context,
   upstreamHeaders: Headers,
 ): void => {
-  const headers = createProviderProxyResponseHeaders(upstreamHeaders)
-  headers.delete("set-cookie")
-  headers.delete("x-models-etag")
-
+  const headers = buildForwardedProviderResponseHeaders(upstreamHeaders)
   for (const [headerName, headerValue] of headers) {
     c.header(headerName, headerValue)
   }

@@ -20,11 +20,7 @@
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> | 简体中文
-</p>
-
-<p align="center">
-  <a href="https://github.com/caozhiyuan/copilot-api/releases/latest"><strong>下载桌面应用</strong></a> &middot; <a href="https://caozhiyuan.github.io/copilot-api/">项目文档</a>
+  <a href="README.md">English</a> | 简体中文 &middot; <a href="docs/guides/zh-CN/README.md">项目文档</a>
 </p>
 
 Copilot API 是一个本地 AI 网关。你可以把 Claude Code、OpenCode、Codex、Antigravity CLI（`agy`）等客户端连接到它，再通过同一个地址使用 GitHub Copilot、Codex、xAI 或其他模型服务。
@@ -36,45 +32,8 @@ Copilot API 是一个本地 AI 网关。你可以把 Claude Code、OpenCode、Co
 - **一个地址，四种接口**，支持 OpenAI 兼容的 Chat Completions（`/v1/chat/completions`）、OpenAI Responses（`/v1/responses`）、Anthropic 兼容的 Messages（`/v1/messages`）和 Gemini REST（`/v1beta/models` 下的接口）。
 - **支持多家模型服务**：可使用 GitHub Copilot、内置 Codex 和 xAI，也可接入 Kimi、DeepSeek、阿里云百炼（DashScope）、OpenRouter、OpenCode Go、Google Gemini 等服务。先登录账号或填写 API Key，再启动网关。不使用 GitHub Copilot 也可以运行，只需配置并启用至少一个模型服务（provider）。
 - **方便接入编程助手**，提供 Claude Code、OpenCode、Codex、Antigravity CLI 和 DeepSeek Harness 的一键桌面接入与配置指南，支持模型自动发现，并提供可安装的联网搜索、图片与视频 [Agent Skills](docs/guides/zh-CN/integrations.md#install-agent-skills)。
-- **支持 SSE 流式输出**，四种接口都可以边生成边返回内容。网关连接 Copilot 时会根据模型能力使用 WebSocket 或 HTTP。连接 Codex 时，流式请求默认使用 WebSocket，也可通过 `useResponsesApiWebSocket` 切换为 HTTP。
+- **流式输出与 WebSocket**：四种接口都支持 SSE 流式输出，上游支持 WebSocket 时网关会自动使用。
 - **桌面应用、内置 Web 管理台与用量管控**：提供 Electron 桌面端，并内置面向 Docker / 服务器 / CLI 用户的 **Web 管理台**（`/console`），无需手改 `config.json` 即可管理模型服务、订阅额度、带美元上限的 API Key、Token 用量分析、高级配置、实时日志与编程助手配置。
-
-<a id="desktop-app"></a>
-
-## 桌面应用
-
-更喜欢图形界面？下载安装桌面应用后，就可以登录账号或填写 API Key、一键接入编程客户端、一键启停本地服务，并在同一窗口查看订阅额度、Token 用量、API Key 预算上限、图片/视频创作与请求日志。
-
-https://github.com/user-attachments/assets/c1d32e76-2e16-42a0-8599-0a4eb07ddbc4
-
-<details>
-<summary>查看桌面端高清截图（首页、客户端接入、Token 用量、API Key 限额）</summary>
-
-<p align="center">
-  <img src="docs/screenshots/desktop-dashboard.png" alt="Copilot API 桌面应用首页" width="49%" />
-  <img src="docs/screenshots/desktop-client-integrations.png" alt="Copilot API 桌面应用一键接入编程客户端" width="49%" />
-</p>
-<p align="center">
-  <img src="docs/screenshots/desktop-token-usage.png" alt="Copilot API 桌面应用 Token 用量页" width="49%" />
-  <img src="docs/screenshots/desktop-api-keys.png" alt="Copilot API 桌面应用 API Key 与美元消费上限管理" width="49%" />
-</p>
-
-</details>
-
-Windows x64（`.exe`）、macOS Apple Silicon（`.dmg`）和 Linux x64（`.AppImage`）安装包发布在 [GitHub Releases](https://github.com/caozhiyuan/copilot-api/releases)。完整配置与高级设置见 [Electron 桌面应用](docs/guides/zh-CN/desktop.md#electron-desktop-app)。
-
-首次下载完整安装包安装后，后续更新通常会使用增量下载，减少下载量。macOS 首次更新若尚无 DMG 缓存，可能会先完整下载一次以建立缓存；缓存不可用或增量下载失败时，会自动回退完整下载。
-
-<a id="web-console"></a>
-
-## 内置 Web 管理台
-
-在网关所在的机器上，打开 `http://localhost:4141/console`。从其他设备访问 Docker、服务器或 NAS 上的网关时，建议通过 HTTPS 反向代理访问，例如 `https://gateway.example.com/console`。远程 HTTP 会明文传输 Admin Key，管理台会显示提示。
-
-- **Admin Key 登录（默认安全关闭）：** 使用 `config.json` 中的 `auth.adminApiKey` 登录（Docker 部署在挂载的 `/data` 目录内）；所有 `/admin/*` 管理接口均严格校验 Admin API Key。
-- **远程一站式管理：** 网页端即可启停与配置 Provider、查看订阅额度与 Token 用量统计、管理客户端 API Key 与美元限额、可视化或 JSON 编辑 `config.json` 并热重载配置，以及实时查看网关日志。
-- **可视化 Coding Agent 配置生成：** 支持 **Codex、Claude Code、OpenCode、DeepSeek Harness、AGY CLI**，自动带出网关地址、API Key 和可用模型列表，一键复制或下载配置文件及跨平台终端命令（`macOS / Linux` 与 `Windows PowerShell`），不修改服务器本地文件。使用可选的 Agent Skills 时，请先运行生成的环境变量命令，再启动 Codex 或 Claude Code。
-- **开箱即用与源码运行：** npm 发布包与 Docker 镜像均已预构建前端资源；本地从源码启动可使用 `bun run start:web`（或先执行 `bun run build:web` 再运行 `bun run start start`）。原有的只读用量看板 `/usage-viewer` 保持兼容不变。
 
 <a id="quick-start"></a>
 
@@ -104,8 +63,7 @@ bunx --bun @jeffreycao/copilot-api start
 `--bun` 用于选择 Bun 运行时，日常启动省略 `@latest` 以复用缓存。全局安装与升级方式见 [Bun 使用说明](docs/guides/zh-CN/getting-started.md#using-with-bun)。
 
 > [!NOTE]
-> 如需信任系统安装的 CA 证书（例如使用企业 HTTPS 代理时），`npx` 无需额外设置：Node.js >= 22.19.0 启动时会通过 [`tls.setDefaultCACertificates()`](https://nodejs.org/api/tls.html#tlssetdefaultcacertificatescerts) 自动合并系统 CA 证书。只有 Bun 需要在运行 `bunx --bun` 前设置 `NODE_USE_SYSTEM_CA=1`：bash/zsh 使用 `export NODE_USE_SYSTEM_CA=1`，PowerShell 使用 `$env:NODE_USE_SYSTEM_CA="1"`（Bun >= 1.4.4）。
-> 桌面应用默认会为启动的服务设置这个变量；如果你已经设置过，则使用你的设置。
+> 使用企业 HTTPS 代理？`npx` 会自动信任系统 CA 证书。使用 Bun 时，需在运行 `bunx --bun` 前设置 `NODE_USE_SYSTEM_CA=1`（bash/zsh：`export NODE_USE_SYSTEM_CA=1`；PowerShell：`$env:NODE_USE_SYSTEM_CA="1"`）。桌面应用会自动设置。
 
 验证网关已启动：
 
@@ -113,12 +71,43 @@ bunx --bun @jeffreycao/copilot-api start
 curl http://localhost:4141/v1/models
 ```
 
-> [!NOTE]
-> 保存 Token 用量历史需要 Bun >= 1.4.4，或带内置 `node:sqlite` 的 Node.js（22.13.0 起可用）。请使用上方安全公告中的已修补 Node.js 版本。详见[通过 npx 使用](docs/guides/zh-CN/getting-started.md#using-with-npx)。
-
 接下来可选择 [Claude Code](docs/guides/zh-CN/claude-code.md#using-with-claude-code)、[OpenCode](docs/guides/zh-CN/opencode.md#using-with-opencode)、[Codex](docs/guides/zh-CN/codex.md#using-with-codex)、[Antigravity CLI](docs/guides/zh-CN/agy-cli.md#接入-copilot-api) 或 [DeepSeek Harness](docs/guides/zh-CN/dsh.md#using-with-deepseek-harness) 的接入指南，也可通过 [Docker](docs/guides/zh-CN/docker.md#using-with-docker) 运行。
 
-**Codex 多 Agent 兼容性：** 可通过 [`codexMultiAgentV1`](docs/guides/zh-CN/configuration.md#codex-多-agent-兼容性) 在目录中声明 V1，默认仍为 V2。应用网关配置后需**新建 Codex 会话**。运行中刷新目录不会切换会话已确定的版本，恢复旧会话也会沿用已记录的版本；CLI 显式配置可能优先。
+## 桌面应用与内置 Web 管理台
+
+两种界面都能配置模型服务、选择可用模型、查看订阅额度和 Token 用量、为每个 API Key 设置美元消费上限，还能在线编辑配置并实时查看日志。
+
+<a id="desktop-app"></a>
+
+### 桌面应用
+
+从 [GitHub Releases](https://github.com/caozhiyuan/copilot-api/releases) 下载桌面应用，支持 Windows x64（`.exe`）、macOS Apple Silicon（`.dmg`）和 Linux x64（`.AppImage`）。登录账号或填写 API Key 后，即可启动本地网关、一键接入编程助手，或在应用内生成图片和视频。详见[桌面应用指南](docs/guides/zh-CN/desktop.md#electron-desktop-app)。
+
+https://github.com/user-attachments/assets/f8698a67-6a53-4446-934d-cd5748daf0b6
+
+<details>
+<summary>查看桌面端高清截图（首页、客户端接入、Token 用量、API Key 限额）</summary>
+
+<p align="center">
+  <img src="docs/screenshots/desktop-dashboard.png" alt="Copilot API 桌面应用首页" width="49%" />
+  <img src="docs/screenshots/desktop-client-integrations.png" alt="Copilot API 桌面应用一键接入编程客户端" width="49%" />
+</p>
+<p align="center">
+  <img src="docs/screenshots/desktop-token-usage.png" alt="Copilot API 桌面应用 Token 用量页" width="49%" />
+  <img src="docs/screenshots/desktop-api-keys.png" alt="Copilot API 桌面应用 API Key 与美元消费上限管理" width="49%" />
+</p>
+
+</details>
+
+<a id="web-console"></a>
+
+### 内置 Web 管理台
+
+在网关所在的机器上打开 <http://localhost:4141/console>，使用 `config.json` 中的 `auth.adminApiKey` 登录。Docker 部署的配置文件位于 `/data/config.json`。如果只需查看用量，可以打开 `/usage-viewer`。
+
+- **远程访问**时，请使用 HTTPS 反向代理，例如 `https://gateway.example.com/console`。通过 HTTP 远程登录会明文传输 Admin Key。
+- **接入编程助手**时，可复制或下载 Codex、Claude Code、OpenCode、DeepSeek Harness 和 AGY CLI 的配置及终端命令。使用 Agent Skills 前，请先运行生成的环境变量命令，再启动 Codex 或 Claude Code。
+- **从源码运行**时，使用 `bun run start:web` 构建管理台并启动网关。npm 包和 Docker 镜像已包含管理台。
 
 <a id="compatibility"></a>
 

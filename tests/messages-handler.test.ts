@@ -14,18 +14,19 @@ import type { AnthropicMessagesPayload } from "~/lib/types/anthropic"
 import {
   compactSummaryPromptStart,
   compactTextOnlyGuard,
-} from "~/lib/http/compact"
+} from "@copilot-api/runtime/http/compact"
 import { createFallbackModel } from "~/lib/catalog/provider-model"
+import { requestContext } from "~/lib/http/request-context"
 import { traceIdMiddleware } from "~/lib/http/trace"
+import * as gatewayLogger from "~/lib/logger"
 
-const actualStateModule = await import("~/lib/state")
-const actualConfigModule = await import("~/lib/config")
+const actualStateModule = await import("@copilot-api/runtime/state")
+const actualConfigModule = await import("@copilot-api/runtime/config")
 const actualModelsModule = await import("~/lib/catalog/models")
 const actualUtilsModule = await import("~/lib/utils")
 const { responsesUtilsDependencies } = await import("~/routes/responses/utils")
-const actualProviderMessagesModule = await import(
-  "~/routes/provider/messages/handler"
-)
+const actualProviderMessagesModule =
+  await import("~/routes/provider/messages/handler")
 
 const state = {
   ...actualStateModule.state,
@@ -35,7 +36,7 @@ const state = {
 
 let messagesApiEnabled = true
 let responsesApiWebSocketEnabled = true
-let modelMappings: Record<string, string> = {}
+let modelMappings: Record<string, string | Array<string>> = {}
 let claudeAutoModel: string | undefined
 let restoreClaudeAutoModel = () => {}
 type SelectedModel = {
@@ -45,6 +46,7 @@ type SelectedModel = {
 
 type FlowCallOptions = {
   compactType?: number
+  omitTrailingThinkingSignature?: boolean
   requestId: string
   sessionId?: string
   subagentMarker?: unknown
@@ -81,15 +83,18 @@ const handleWithChatCompletions = mock(
   ) => Promise.resolve(new Response("chat")),
 )
 
-await mock.module("~/lib/state", () => ({
+await mock.module("@copilot-api/runtime/state", () => ({
   ...actualStateModule,
   state,
 }))
-await mock.module("~/lib/config", () => ({
+await mock.module("@copilot-api/runtime/config", () => ({
   ...actualConfigModule,
   isMessagesApiEnabled: () => messagesApiEnabled,
   isResponsesApiWebSocketEnabled: () => responsesApiWebSocketEnabled,
-  resolveMappedModel: (model: string) => modelMappings[model] ?? model,
+  resolveMappedModelTargets: (model: string) => {
+    const mapped = modelMappings[model]
+    return Array.isArray(mapped) ? mapped : [mapped ?? model]
+  },
 }))
 await mock.module("~/lib/utils", () => ({
   ...actualUtilsModule,
@@ -162,6 +167,126 @@ afterEach(() => {
 })
 
 describe("messages handler orchestration", () => {
+  test("omits safeguards from request logs and leaves stripping to the transport", async () => {
+    selectedModel = {
+      id: "upstream-model",
+      supported_endpoints: ["/v1/messages"],
+    }
+    const safeguards = [{ type: "dangerous_tool_use" }]
+    const debug = spyOn(gatewayLogger, "debugJson")
+    try {
+      const response = await createApp().request("/", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "anthropic-beta": "dangerous-tool-use-2026-09-03",
+        },
+        body: JSON.stringify(createPayload({ safeguards })),
+      })
+      expect(response.status).toBe(200)
+      const requestLog = debug.mock.calls.find(
+        ([, label]) => label === "Anthropic request payload:",
+      )
+      expect(requestLog?.[2]).toBeDefined()
+      expect(requestLog?.[2]).not.toHaveProperty("safeguards")
+      expect(handleWithMessagesApi).toHaveBeenCalledTimes(1)
+      expect(handleWithMessagesApi.mock.calls[0][1]).toHaveProperty(
+        "safeguards",
+        safeguards,
+      )
+    } finally {
+      debug.mockRestore()
+    }
+  })
+
+  test.each([
+    ["github-copilot/org/reviewer", 200],
+    ["missing/reviewer", 404],
+    ["/reviewer", 400],
+    ["github-copilot/", 400],
+  ])("routes a configured reviewer strictly (%s)", async (model, status) => {
+    const resolver = spyOn(
+      actualProviderMessagesModule.providerMessagesHandlerDependencies,
+      "resolveProviderConfig",
+    ).mockResolvedValue(null)
+    try {
+      const app = new Hono()
+      app.use(traceIdMiddleware)
+      app.onError(() => new Response(null, { status: 400 }))
+      app.post("/", (c) => {
+        requestContext.getStore()!.safeguardsReview = true
+        return handleCompletionPayload(c, createPayload({ model }), {
+          skipModelMapping: true,
+        })
+      })
+      const response = await app.request("/", { method: "POST" })
+      expect(response.status).toBe(status)
+      if (status === 200) {
+        expect(handleWithChatCompletions.mock.calls[0]?.[1].model).toBe(
+          "org/reviewer",
+        )
+      } else {
+        expect(handleWithChatCompletions).not.toHaveBeenCalled()
+      }
+      if (status === 404) expect(resolver).toHaveBeenCalledWith("missing")
+      else expect(resolver).not.toHaveBeenCalled()
+    } finally {
+      resolver.mockRestore()
+    }
+  })
+
+  test("maps the safeguards reviewer before choosing a provider", async () => {
+    modelMappings = { "gpt-6-luna": "codex/gpt-6-luna" }
+    const providerHandler = spyOn(
+      actualProviderMessagesModule,
+      "handleProviderMessagesForProvider",
+    ).mockResolvedValue(new Response("codex"))
+    try {
+      const app = new Hono()
+      app.use(traceIdMiddleware)
+      app.post("/", (c) => {
+        requestContext.getStore()!.safeguardsReview = true
+        return handleCompletionPayload(
+          c,
+          createPayload({ model: "gpt-6-luna" }),
+        )
+      })
+      const response = await app.request("/", { method: "POST" })
+
+      expect(await response.text()).toBe("codex")
+      expect(providerHandler).toHaveBeenCalledTimes(1)
+      const { payload, provider } = providerHandler.mock.calls[0][1]
+      expect(provider).toBe("codex")
+      expect(payload.model).toBe("gpt-6-luna")
+      expect(handleWithChatCompletions).not.toHaveBeenCalled()
+    } finally {
+      providerHandler.mockRestore()
+    }
+  })
+
+  test("allows the exact Copilot reviewer on a multi-target mapping", async () => {
+    const target = "github-copilot/gpt-6-luna"
+    modelMappings = { reviewer: [target, "codex/gpt-6-luna"] }
+    const app = new Hono()
+    app.use(traceIdMiddleware)
+    app.post("/", (c) => {
+      const request = requestContext.getStore()!
+      request.safeguardsReview = true
+      request.apiKey = {
+        id: "reviewer-only",
+        key: "test-key",
+        allowedModels: [target],
+      }
+      return handleCompletionPayload(c, createPayload({ model: "reviewer" }))
+    })
+
+    const response = await app.request("/", { method: "POST" })
+
+    expect(response.status).toBe(200)
+    expect(handleWithChatCompletions).toHaveBeenCalledTimes(1)
+    expect(handleWithChatCompletions.mock.calls[0][1].model).toBe("gpt-6-luna")
+  })
+
   test.each<{
     name: string
     userAgent?: string
@@ -1232,5 +1357,118 @@ describe("messages handler orchestration", () => {
     expect(options.sessionId).toBe("dispatch-session")
     expect(options.requestId).toBe("dispatch-request")
     expect(options.subagentMarker).toEqual(dispatchMarker)
+  })
+
+  test.each([
+    {
+      userAgent: "claude-cli/2.1.258 (external, sdk-cli)",
+      expected: true,
+    },
+    {
+      userAgent: "claude-cli/2.1.258 (external, cli)",
+      expected: false,
+    },
+    {
+      userAgent: "vscode_claude_code/2.1.258 (external, sdk-ts)",
+      expected: false,
+    },
+    {
+      userAgent: "opencode/1.0.0",
+      expected: false,
+    },
+  ])(
+    "sets omitTrailingThinkingSignature=$expected on Chat Completions flow for user-agent $userAgent",
+    async ({ userAgent, expected }) => {
+      selectedModel = {
+        id: "gemini-4-argon",
+        supported_endpoints: ["/chat/completions"],
+      }
+
+      const response = await createApp().request("/", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "user-agent": userAgent,
+        },
+        body: JSON.stringify(
+          createPayload({ model: "gemini-4-argon", stream: true }),
+        ),
+      })
+
+      expect(response.status).toBe(200)
+      expect(handleWithChatCompletions).toHaveBeenCalledTimes(1)
+      expect(
+        handleWithChatCompletions.mock.calls[0][2]
+          .omitTrailingThinkingSignature,
+      ).toBe(expected)
+    },
+  )
+
+  test("forwards omitTrailingThinkingSignature to provider model aliases on /v1/messages", async () => {
+    const providerResolver = spyOn(
+      actualProviderMessagesModule.providerMessagesHandlerDependencies,
+      "resolveProviderConfig",
+    ).mockResolvedValue({
+      name: "openrouter",
+      type: "openai-compatible",
+      baseUrl: "https://openrouter.example/v1",
+      apiKey: "test-token",
+      authType: "authorization",
+    })
+    const providerHandler = spyOn(
+      actualProviderMessagesModule,
+      "handleProviderMessagesForProvider",
+    ).mockResolvedValue(new Response("provider"))
+    try {
+      const response = await createApp().request("/", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "user-agent": "claude-cli/2.1.258 (external, sdk-cli)",
+        },
+        body: JSON.stringify(
+          createPayload({ model: "openrouter/gemini-4-argon", stream: true }),
+        ),
+      })
+
+      expect(response.status).toBe(200)
+      expect(providerHandler).toHaveBeenCalledTimes(1)
+      expect(
+        providerHandler.mock.calls[0][1].omitTrailingThinkingSignature,
+      ).toBe(true)
+    } finally {
+      providerResolver.mockRestore()
+      providerHandler.mockRestore()
+    }
+  })
+
+  test("leaves omitTrailingThinkingSignature undefined when handleCompletionPayload is called directly", async () => {
+    selectedModel = {
+      id: "gemini-4-argon",
+      supported_endpoints: ["/chat/completions"],
+    }
+
+    const app = new Hono()
+    app.post("/", (c) =>
+      handleCompletionPayload(
+        c,
+        createPayload({ model: "gemini-4-argon", stream: true }),
+        { usageEndpoint: "generate_content" },
+      ),
+    )
+
+    const response = await app.request("/", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "user-agent": "claude-cli/2.1.258 (external, sdk-cli)",
+      },
+      body: JSON.stringify(createPayload()),
+    })
+
+    expect(response.status).toBe(200)
+    expect(
+      handleWithChatCompletions.mock.calls[0][2].omitTrailingThinkingSignature,
+    ).toBeUndefined()
   })
 })

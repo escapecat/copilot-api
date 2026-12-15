@@ -1,4 +1,4 @@
-import type { Model } from "~/lib/types/models"
+import type { Model } from "@copilot-api/core/types/models"
 
 import {
   COMPACT_AUTO_CONTINUE,
@@ -9,9 +9,9 @@ import {
   compactSystemPromptStarts,
   compactTextOnlyGuard,
   type CompactType,
-} from "~/lib/http/compact"
+} from "@copilot-api/runtime/http/compact"
 import { isClaudeUserAgent } from "~/lib/catalog/claude-models"
-import { getReasoningEffortForModel } from "~/lib/config"
+import { getReasoningEffortForModel } from "@copilot-api/runtime/config"
 import { normalizeSdkModelId } from "~/lib/catalog/models"
 
 import type {
@@ -45,8 +45,7 @@ const CLAUDE_CODE_CCH_SEGMENT_PATTERN = /(^|;\s*)cch=[^;]+;/u
 
 type AnthropicAttachmentBlock = AnthropicImageBlock | AnthropicDocumentBlock
 type AnthropicMessageContentBlock =
-  | AnthropicUserContentBlock
-  | AnthropicAssistantContentBlock
+  AnthropicUserContentBlock | AnthropicAssistantContentBlock
 
 const createTextBlock = (text: string): AnthropicTextBlock => ({
   type: "text",
@@ -918,13 +917,12 @@ export const appendClaudeContinuationMessage = (
 export const prepareMessagesApiPayload = (
   payload: AnthropicMessagesPayload,
   selectedModel?: Model,
+  allowThinkingUpdates = false,
 ): void => {
   stripCacheControl(payload)
   applyTopLevelCacheControl(payload)
   stripToolEagerInputStreaming(payload)
   filterAssistantThinkingBlocks(payload)
-
-  const hasThinking = Boolean(payload.thinking)
 
   // https://platform.claude.com/docs/en/build-with-claude/extended-thinking#extended-thinking-with-tool-use
   // Using tool_choice: {"type": "any"} or tool_choice: {"type": "tool", "name": "..."} will result in an error because these options force tool use, which is incompatible with extended thinking.
@@ -932,14 +930,14 @@ export const prepareMessagesApiPayload = (
   const disableThink = toolChoice?.type === "any" || toolChoice?.type === "tool"
 
   if (selectedModel?.capabilities.supports.adaptive_thinking && !disableThink) {
-    payload.thinking = {
-      type: "adaptive",
-    }
-    // align with vscode copilot
-    if (!hasThinking) {
-      payload.thinking.display = "summarized"
-    }
-    if (shouldSummarizeThinkingDisplayForModel(payload.model)) {
+    const thinking = payload.thinking
+    payload.thinking = { type: "adaptive" }
+    if (allowThinkingUpdates && thinking?.display === "updates") {
+      payload.thinking.display = "updates"
+    } else if (
+      !thinking
+      || shouldSummarizeThinkingDisplayForModel(payload.model)
+    ) {
       payload.thinking.display = "summarized"
     }
     let effort =
@@ -950,11 +948,7 @@ export const prepareMessagesApiPayload = (
     const reasoningEffort = selectedModel.capabilities.supports.reasoning_effort
     if (reasoningEffort && !reasoningEffort.includes(effort)) {
       effort = reasoningEffort.at(-1) as
-        | "low"
-        | "medium"
-        | "high"
-        | "xhigh"
-        | "max"
+        "low" | "medium" | "high" | "xhigh" | "max"
     }
     payload.output_config = {
       ...payload.output_config,

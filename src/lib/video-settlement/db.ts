@@ -1,5 +1,5 @@
 import type { SqliteDatabase } from "~/lib/storage/sqlite"
-import type { VideoUsageJob } from "~/lib/types/token-usage"
+import type { VideoUsageJob } from "@copilot-api/core/types/token-usage"
 
 export const VIDEO_USAGE_POLL_INTERVAL_MS = 5000
 
@@ -10,14 +10,27 @@ export function initializeVideoUsageJobs(db: SqliteDatabase): void {
       request_id TEXT NOT NULL,
       api_key_id TEXT NOT NULL,
       api_key_name TEXT,
+      upstream_credential TEXT,
+      oauth_account_id TEXT,
       model TEXT NOT NULL,
       trace_id TEXT NOT NULL,
+      root_session_id TEXT,
       session_id TEXT NOT NULL,
       settled INTEGER NOT NULL DEFAULT 0,
       next_poll_at_ms INTEGER,
       PRIMARY KEY (provider_name, request_id)
     )
   `)
+  const columns = db.prepare("PRAGMA table_info(api_key_video_jobs)").all()
+  for (const name of [
+    "upstream_credential",
+    "oauth_account_id",
+    "root_session_id",
+  ]) {
+    if (!columns.some((column) => column.name === name)) {
+      db.exec(`ALTER TABLE api_key_video_jobs ADD COLUMN ${name} TEXT`)
+    }
+  }
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_api_key_video_jobs_due
     ON api_key_video_jobs(provider_name, next_poll_at_ms)
@@ -26,11 +39,11 @@ export function initializeVideoUsageJobs(db: SqliteDatabase): void {
   // Keep ownership and settlement for jobs accepted before the queue existed.
   db.exec(`
     INSERT INTO api_key_video_jobs (
-      provider_name, request_id, api_key_id, api_key_name, model, trace_id,
+      provider_name, request_id, api_key_id, api_key_name, upstream_credential, model, trace_id,
       session_id, settled, next_poll_at_ms
     )
     SELECT pending.provider_name, substr(pending.upstream_request_id, 9),
-      pending.api_key_id, pending.api_key_name, pending.model, pending.trace_id,
+      pending.api_key_id, pending.api_key_name, pending.upstream_credential, pending.model, pending.trace_id,
       pending.session_id, completed.id IS NOT NULL,
       CASE WHEN completed.id IS NULL THEN pending.created_at_ms ELSE NULL END
     FROM token_usage_events AS pending
@@ -70,9 +83,9 @@ export function writeVideoUsageJobRow(
   db.prepare(
     `
     INSERT INTO api_key_video_jobs (
-      provider_name, request_id, api_key_id, api_key_name, model, trace_id,
-      session_id, next_poll_at_ms
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      provider_name, request_id, api_key_id, api_key_name, upstream_credential, model, trace_id,
+      session_id, next_poll_at_ms, oauth_account_id, root_session_id
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT (provider_name, request_id) DO NOTHING
   `,
   ).run(
@@ -80,10 +93,13 @@ export function writeVideoUsageJobRow(
     job.request_id,
     job.api_key_id,
     job.api_key_name,
+    job.upstream_credential ?? null,
     job.model,
     job.trace_id,
     job.session_id,
-    Date.now() + VIDEO_USAGE_POLL_INTERVAL_MS,
+    job.api_key_id ? Date.now() + VIDEO_USAGE_POLL_INTERVAL_MS : null,
+    job.oauth_account_id ?? null,
+    job.root_session_id ?? null,
   )
 }
 

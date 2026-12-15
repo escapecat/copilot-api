@@ -1,6 +1,8 @@
 import { ipcMain } from 'electron'
 
-import { invalidateConfigCache } from '../../../src/lib/config/config-store'
+import { invalidateConfigCache } from '@copilot-api/runtime/config/config-store'
+import { isAdminDiagnosticsResponse } from '../../shared/diagnostics'
+import { setTokenUsageQueryFilters } from '../../shared/token-usage-filters'
 import { readToken } from '../auth'
 import { tMain } from '../i18n'
 import {
@@ -22,12 +24,13 @@ import { readSettings, writeSettings } from '../settings-store'
 import {
   isValidServerHost,
   resolveEffectiveServerHost,
-} from '../../src/lib/server-url'
+} from '../../shared/server-url'
 import type {
   DesktopAuthMode,
   SubscriptionProvider,
   SubscriptionUsage,
-} from '../../src/types/ipc'
+  TokenUsageUpstreamCredential,
+} from '../../shared/types/ipc'
 
 import {
   getServerAuthInfo,
@@ -172,6 +175,13 @@ export function registerServerAndUsageIpcHandlers({
     fetchAdminTokenUsageJson(`${getServerBaseUrl()}/admin/usage`),
   )
 
+  ipcMain.handle('server:fetch-diagnostics', async () => {
+    const result = await fetchAdminTokenUsageJson(
+      `${getServerBaseUrl()}/admin/diagnostics`,
+    )
+    return isAdminDiagnosticsResponse(result) ? result : null
+  })
+
   ipcMain.handle('server:fetch-models', async () => {
     const baseUrl = getServerBaseUrl()
     try {
@@ -189,22 +199,32 @@ export function registerServerAndUsageIpcHandlers({
 
   ipcMain.handle(
     'server:fetch-token-usage',
-    async (_event, period: string, apiKeyId?: string) => {
-      const normalizedPeriod = normalizePeriod(period)
-      const query = `period=${normalizedPeriod}${apiKeyId ? '&api_key_id=' + encodeURIComponent(apiKeyId) : ''}`
+    async (
+      _event,
+      period: string,
+      apiKeyId?: string,
+      upstreamCredential?: TokenUsageUpstreamCredential,
+    ) => {
+      const params = new URLSearchParams({ period: normalizePeriod(period) })
+      setTokenUsageQueryFilters(params, apiKeyId, upstreamCredential)
       return fetchAdminTokenUsageJson(
-        `${getServerBaseUrl()}/admin/token-usage?${query}`,
+        `${getServerBaseUrl()}/admin/token-usage?${params.toString()}`,
       )
     },
   )
 
   ipcMain.handle(
     'server:fetch-token-usage-daily',
-    async (_event, period: string, apiKeyId?: string) => {
-      const normalizedPeriod = normalizePeriod(period)
-      const query = `period=${normalizedPeriod}${apiKeyId ? '&api_key_id=' + encodeURIComponent(apiKeyId) : ''}`
+    async (
+      _event,
+      period: string,
+      apiKeyId?: string,
+      upstreamCredential?: TokenUsageUpstreamCredential,
+    ) => {
+      const params = new URLSearchParams({ period: normalizePeriod(period) })
+      setTokenUsageQueryFilters(params, apiKeyId, upstreamCredential)
       return fetchAdminTokenUsageJson(
-        `${getServerBaseUrl()}/admin/token-usage/daily?${query}`,
+        `${getServerBaseUrl()}/admin/token-usage/daily?${params.toString()}`,
       )
     },
   )
@@ -217,6 +237,7 @@ export function registerServerAndUsageIpcHandlers({
       page: number,
       pageSize: number,
       apiKeyId?: string,
+      upstreamCredential?: TokenUsageUpstreamCredential,
     ) => {
       const normalizedPage =
         Number.isFinite(page) && page > 0 ? Math.floor(page) : 1
@@ -227,7 +248,7 @@ export function registerServerAndUsageIpcHandlers({
         page_size: String(normalizedPageSize),
         period: normalizePeriod(period),
       })
-      if (apiKeyId) params.set('api_key_id', apiKeyId)
+      setTokenUsageQueryFilters(params, apiKeyId, upstreamCredential)
       return fetchAdminTokenUsageJson(
         `${getServerBaseUrl()}/admin/token-usage/events?${params.toString()}`,
       )
@@ -242,6 +263,7 @@ export function registerServerAndUsageIpcHandlers({
       page: number,
       pageSize: number,
       apiKeyId?: string,
+      upstreamCredential?: TokenUsageUpstreamCredential,
     ) => {
       const normalizedPage =
         Number.isFinite(page) && page > 0 ? Math.floor(page) : 1
@@ -252,7 +274,7 @@ export function registerServerAndUsageIpcHandlers({
         page_size: String(normalizedPageSize),
         period: normalizePeriod(period),
       })
-      if (apiKeyId) params.set('api_key_id', apiKeyId)
+      setTokenUsageQueryFilters(params, apiKeyId, upstreamCredential)
       return fetchAdminTokenUsageJson(
         `${getServerBaseUrl()}/admin/token-usage/sessions?${params.toString()}`,
       )

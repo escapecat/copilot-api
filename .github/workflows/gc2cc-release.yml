@@ -44,23 +44,25 @@ jobs:
         with:
           bun-version: '1.4.4'
       - run: bun install --frozen-lockfile
-      - working-directory: desktop
-        run: bun install --frozen-lockfile
       - run: bun run lint:all
-      - run: bun run typecheck
-      - working-directory: desktop
-        run: bun run typecheck
+      - run: bun run typecheck:all
       - run: bun run build
-      - name: Lock and install the dependency graph that npm consumers will receive
+      - run: bun run test:full > "$RUNNER_TEMP/release-validation.log" 2>&1
+      - name: Lock and retain only the locked portable runtime dependencies
         run: |
+          set -euo pipefail
           lock_dir=$(mktemp -d "$RUNNER_TEMP/consumer-lock.XXXXXX")
-          cp package.json "$lock_dir/package.json"
-          (cd "$lock_dir" && npm install --package-lock-only --ignore-scripts --include=optional --no-audit --no-fund --legacy-peer-deps && npm shrinkwrap --ignore-scripts)
+          node -e '
+            const fs = require("fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            delete pkg.devDependencies;
+            delete pkg.workspaces;
+            fs.writeFileSync(process.argv[1], JSON.stringify(pkg, null, 2) + "\n");
+          ' "$lock_dir/package.json"
+          (cd "$lock_dir" && npm install --package-lock-only --ignore-scripts --include=optional --no-audit --no-fund && npm shrinkwrap --ignore-scripts && npm ci --omit=dev --ignore-scripts --include=optional --no-audit --no-fund)
           cp "$lock_dir/npm-shrinkwrap.json" npm-shrinkwrap.json
-          npm ci --ignore-scripts --include=optional --no-audit --no-fund --legacy-peer-deps
-      - run: bun test --isolate tests desktop/tests plugin > "$RUNNER_TEMP/release-validation.log" 2>&1
-      - name: Retain only the locked portable runtime dependencies
-        run: npm ci --omit=dev --ignore-scripts --include=optional --no-audit --no-fund
+          rm -rf node_modules
+          mv "$lock_dir/node_modules" node_modules
       - name: Stage the exact tested publication bundle before any release write
         shell: bash
         run: |

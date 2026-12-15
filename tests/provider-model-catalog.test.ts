@@ -3,19 +3,19 @@ import { beforeEach, describe, expect, test } from "bun:test"
 import {
   getModelsDevProviderModelRecords,
   installModelsDevCatalog,
-} from "~/lib/catalog/models-dev-cache"
-import { resolveProviderConfigForModel } from "~/lib/config/provider-config"
+} from "@copilot-api/runtime/catalog/models-dev-cache"
+import { resolveProviderConfigForModel } from "@copilot-api/runtime/config/provider-config"
 import { resolveProviderEndpointUrl } from "~/services/providers/provider-proxy"
 import {
   getLocalProviderModelRecords,
   getProviderModelConfig,
   resolveProviderModelsDevId,
-} from "~/lib/catalog/provider-model-catalog"
+} from "@copilot-api/runtime/catalog/provider-model-catalog"
 
 import {
   modelsDevReleaseModelsFixture,
   modelsDevProviderCatalogFixture,
-} from "./fixtures/models-dev-catalog"
+} from "@copilot-api/runtime/testing/models-dev-catalog"
 
 beforeEach(() => installModelsDevCatalog(modelsDevProviderCatalogFixture))
 
@@ -67,6 +67,75 @@ describe("provider model catalogs", () => {
     const records = getLocalProviderModelRecords(provider)
     expect(records?.length).toBeGreaterThan(0)
     expect(records).toEqual(getLocalProviderModelRecords(provider))
+  })
+
+  test("publishes capable manual entries without a cached catalog", () => {
+    installModelsDevCatalog({
+      "opencode-go": modelsDevProviderCatalogFixture["opencode-go"],
+    })
+    const models = {
+      "deepseek-v4.1-flash-1214": {
+        contextWindow: 1_000_000,
+        maxOutputTokens: 32_000,
+        inputModalities: ["text", "image"] as Array<"text" | "image">,
+        reasoningEfforts: ["max"] as Array<"max">,
+        extraBody: { limit: 1 },
+      },
+      "pricing-only": { pricing: { input: 0.3 } },
+    }
+    expect(getLocalProviderModelRecords("dashscope", { models })).toEqual([
+      {
+        id: "deepseek-v4.1-flash-1214",
+        name: "deepseek-v4.1-flash-1214",
+        object: "model",
+        owned_by: "dashscope",
+        created: 0,
+        context_window: 1_000_000,
+        max_output_tokens: 32_000,
+        input_modalities: ["text", "image"],
+        reasoning_efforts: ["max"],
+      },
+    ])
+    expect(getLocalProviderModelRecords("custom", { models })).toBeUndefined()
+    expect(
+      getLocalProviderModelRecords("custom", {
+        modelsDevProviderId: "alibaba-cn",
+        models,
+      }),
+    ).toHaveLength(1)
+    expect(
+      getLocalProviderModelRecords("github-copilot", {
+        modelsDevProviderId: "alibaba-cn",
+        models,
+      }),
+    ).toEqual([])
+  })
+
+  test("deduplicates explicit metadata and preserves filtered catalog entries", () => {
+    installModelsDevCatalog({
+      ...modelsDevProviderCatalogFixture,
+      "alibaba-cn": {
+        models: {
+          ...modelsDevProviderCatalogFixture["alibaba-cn"].models,
+          deprecated: { id: "deprecated", status: "deprecated" },
+        },
+      },
+    })
+    const original = getLocalProviderModelRecords("dashscope")!
+    const records = getLocalProviderModelRecords("dashscope", {
+      models: {
+        "qwen3.8-max": { contextWindow: 123_456 },
+        deprecated: { contextWindow: 42 },
+      },
+    })!
+    expect(records).toHaveLength(original.length)
+    expect(records.filter(({ id }) => id === "qwen3.8-max")).toEqual([
+      {
+        ...original.find(({ id }) => id === "qwen3.8-max"),
+        context_window: 123_456,
+      },
+    ])
+    expect(getLocalProviderModelRecords("dashscope")).toEqual(original)
   })
 
   test("uses cached provider defaults and maps DashScope to Alibaba CN", () => {

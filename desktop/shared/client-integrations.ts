@@ -1,5 +1,7 @@
+import type { AdminClientModelOption } from '@copilot-api/core/types/admin'
+
 export type ClientId = 'claude' | 'opencode' | 'codex' | 'harness'
-export type ClientAgent = ClientId
+export type ClientAgent = ClientId | 'agy'
 export type ClientPlugin = 'agent-inject' | 'tool-search'
 export const CODEX_SANDBOX_MODES = [
   'danger-full-access',
@@ -101,16 +103,13 @@ export interface ClientIntegrationStatus {
 export interface ClientIntegrationsState {
   baseUrl: string
   apiKeys: string[]
+  apiKeyNames?: Array<{ key: string; name: string }>
   restrictedKeys?: Array<{ id: string; key: string }>
   clients: ClientIntegrationStatus[]
   harnessProfiles: string[]
 }
 
-export interface ClientModelOption {
-  id: string
-  name: string
-  reasoningEfforts?: string[]
-}
+export type ClientModelOption = AdminClientModelOption
 
 export interface ClientSetupResult {
   status: ClientIntegrationStatus

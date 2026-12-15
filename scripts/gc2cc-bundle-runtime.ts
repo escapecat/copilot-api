@@ -150,7 +150,10 @@ export function packAndVerifyGlobalConsumer(
     delete scripts.prepare
     delete scripts.prepack
     delete scripts.postpack
-    writeFileSync(packagePath, JSON.stringify({ ...pkg, scripts }, null, 2))
+    const packedPkg = { ...pkg, scripts } as Record<string, unknown>
+    delete packedPkg.devDependencies
+    delete packedPkg.workspaces
+    writeFileSync(packagePath, JSON.stringify(packedPkg, null, 2))
     const packed = JSON.parse(
       run([
         "pack",

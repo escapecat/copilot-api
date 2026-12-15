@@ -1,14 +1,19 @@
-import { isApiKeyModelAllowed } from "../config/api-key-config"
-import { HTTPError } from "./http-error"
-import { getRawProviderConfig } from "../config/provider-config"
-import { requestContext } from "./request-context-store"
+import { getExchangeRates } from "@copilot-api/runtime/config"
+import { isApiKeyModelAllowed } from "@copilot-api/runtime/config/api-key-config"
+import { HTTPError } from "@copilot-api/runtime/http/http-error"
+import { getRawProviderConfig } from "@copilot-api/runtime/config/provider-config"
+import { requestContext } from "@copilot-api/runtime/http/request-context-store"
 import { getTokenUsagePricingCurrency } from "../token-usage/pricing"
-import { resolveUsdRate } from "../token-usage/currency"
-import type { ResolvedProviderConfig } from "../types/config"
-import type { TokenUsageEndpoint } from "../types/token-usage"
+import { resolveUsdRate } from "@copilot-api/core/currency"
+import type { GatewayApiKeyConfig } from "@copilot-api/core/types/api-key"
+import type { ResolvedProviderConfig } from "@copilot-api/core/types/config"
+import type { TokenUsageEndpoint } from "@copilot-api/core/types/token-usage"
 
-export { requestContext, type RequestContext } from "./request-context-store"
-export type { RequestTiming } from "../types/token-usage"
+export {
+  requestContext,
+  type RequestContext,
+} from "@copilot-api/runtime/http/request-context-store"
+export type { RequestTiming } from "@copilot-api/core/types/token-usage"
 
 const TRACE_ID_MAX_LENGTH = 64
 const TRACE_ID_PATTERN = /^\w[\w.-]*$/
@@ -23,17 +28,18 @@ export function formatPluginActualModel(
     : `${provider}/${model}`
 }
 
-export function setPluginRequestActualModel(
+export function getApiKeyModelAccessError(
+  key: GatewayApiKeyConfig | undefined,
   model: string,
   provider?: string | ResolvedProviderConfig,
   endpoint?: TokenUsageEndpoint,
-): void {
-  const key = requestContext.getStore()?.apiKey
+): HTTPError | null {
+  if (!key) return null
   const name =
     (typeof provider === "string" ? provider : provider?.name)
     ?? "github-copilot"
-  if (key && !isApiKeyModelAllowed(key, model, name)) {
-    throw new HTTPError(
+  if (!isApiKeyModelAllowed(key, model, name)) {
+    return new HTTPError(
       "Model is not allowed for this API key",
       Response.json(
         {
@@ -45,9 +51,10 @@ export function setPluginRequestActualModel(
         },
         { status: 403 },
       ),
+      { local: true },
     )
   }
-  if (key?.quota) {
+  if (key.quota) {
     const config =
       typeof provider === "object" ? provider : getRawProviderConfig(name)
     const currency = getTokenUsagePricingCurrency({
@@ -58,9 +65,10 @@ export function setPluginRequestActualModel(
       pricing: config?.models?.[model]?.pricing,
       pricingCurrency: config?.pricingCurrency,
       baseUrl: config?.baseUrl,
+      modelsDevProviderId: config?.modelsDevProviderId,
     })
-    if (resolveUsdRate(currency) === undefined)
-      throw new HTTPError(
+    if (resolveUsdRate(currency, getExchangeRates()) === undefined) {
+      return new HTTPError(
         "Model pricing unavailable for this spending limit",
         Response.json(
           {
@@ -75,11 +83,32 @@ export function setPluginRequestActualModel(
           },
           { status: 403 },
         ),
+        { local: true },
       )
+    }
   }
-  requestContext
-    .getStore()
-    ?.pluginRequest?.setActualModel(formatPluginActualModel(model, name))
+  return null
+}
+
+export function setPluginRequestActualModel(
+  model: string,
+  provider?: string | ResolvedProviderConfig,
+  endpoint?: TokenUsageEndpoint,
+): void {
+  const store = requestContext.getStore()
+  const name =
+    (typeof provider === "string" ? provider : provider?.name)
+    ?? "github-copilot"
+  const accessError = getApiKeyModelAccessError(
+    store?.apiKey,
+    model,
+    provider,
+    endpoint,
+  )
+  if (accessError) {
+    throw accessError
+  }
+  store?.pluginRequest?.setActualModel(formatPluginActualModel(model, name))
 }
 
 export function generateTraceId(): string {

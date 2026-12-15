@@ -1,21 +1,25 @@
-import { randomUUID } from "node:crypto"
 import {
   fetch as undiciFetch,
   type RequestInit as UndiciRequestInit,
 } from "undici"
 
-import { copilotBaseUrl } from "~/lib/providers/api-config"
-import { logCopilotRateLimits } from "~/lib/providers/copilot-rate-limit"
-import { HTTPError } from "~/lib/http/error"
-import { assertGitHubCopilotEnabled } from "~/lib/providers/github-copilot-provider"
-import { DEFAULT_IMAGE_MODELS } from "~/lib/catalog/image-models"
-import { state } from "~/lib/state"
+import { DEFAULT_IMAGE_MODELS } from "@copilot-api/core/image-models"
+import { logCopilotRateLimits } from "@copilot-api/runtime/providers/copilot-rate-limit"
+import { assertGitHubCopilotEnabled } from "@copilot-api/runtime/providers/github-copilot-provider"
+import { state, type State } from "@copilot-api/runtime/state"
 import { createTimeoutDispatcher } from "~/lib/http/timeout-dispatcher"
+import {
+  createCopilotAgentHostHeaders,
+  resolveCopilotAgentHostUrl,
+} from "~/services/copilot/agent-host"
+import {
+  observeCopilotHttpQuota,
+  resolveCopilotRequestRuntime,
+} from "~/services/copilot/runtime"
 
 export const DEFAULT_COPILOT_IMAGE_MODEL =
   DEFAULT_IMAGE_MODELS["github-copilot"]
 
-const COPILOT_CLIENT_VERSION = "copilot/1.0.103-unstable.r40031404408.gba6c003"
 const COPILOT_IMAGES_TIMEOUT_MS = 15 * 60 * 1000
 const copilotImagesDispatcher = createTimeoutDispatcher(
   COPILOT_IMAGES_TIMEOUT_MS,
@@ -24,15 +28,13 @@ const copilotImagesDispatcher = createTimeoutDispatcher(
 export function resolveCopilotImagesUrl(
   requestUrl: string,
   operation: "generations" | "edits",
+  runtime: State = state,
 ): string {
-  const upstreamUrl = new URL(
-    `${copilotBaseUrl(state).replace(/\/+$/u, "")}/v1/images/${operation}`,
+  return resolveCopilotAgentHostUrl(
+    `/v1/images/${operation}`,
+    runtime,
+    new URL(requestUrl).search,
   )
-  if (upstreamUrl.hostname === "api.githubcopilot.com") {
-    upstreamUrl.hostname = `api.${state.accountType}.githubcopilot.com`
-  }
-  upstreamUrl.search = new URL(requestUrl).search
-  return upstreamUrl.toString()
 }
 
 export async function forwardCopilotImages(
@@ -40,37 +42,14 @@ export async function forwardCopilotImages(
   operation: "generations" | "edits",
 ): Promise<Response> {
   assertGitHubCopilotEnabled()
-  if (!state.githubToken) {
-    throw new HTTPError(
-      "GitHub token not found",
-      Response.json(
-        {
-          error: {
-            message: "GitHub token not found",
-            type: "authentication_error",
-          },
-        },
-        { status: 401 },
-      ),
-    )
-  }
+  const runtime = await resolveCopilotRequestRuntime()
+  const headers = await createCopilotAgentHostHeaders(runtime, {
+    accept: request.headers.get("accept") ?? "application/json",
+  })
 
   const init: RequestInit & { duplex: "half" } = {
     method: "POST",
-    headers: {
-      authorization: `Bearer ${state.githubToken}`,
-      "content-type": "application/json",
-      accept: request.headers.get("accept") ?? "application/json",
-      "copilot-integration-id": "vscode-chat",
-      "copilot-harness-id": "copilot-sdk",
-      "editor-version": COPILOT_CLIENT_VERSION,
-      "user-agent": `${COPILOT_CLIENT_VERSION} (${process.platform} unknown) term/unknown client/vscode-agent-host`,
-      "openai-intent": "conversation-agent",
-      "x-initiator": "agent",
-      "x-github-api-version": "2026-08-01",
-      "x-client-machine-id": state.vsCodeDeviceId,
-      "x-interaction-id": randomUUID(),
-    },
+    headers,
     body: request.body,
     duplex: "half",
     signal: AbortSignal.any([
@@ -78,7 +57,7 @@ export async function forwardCopilotImages(
       AbortSignal.timeout(COPILOT_IMAGES_TIMEOUT_MS),
     ]),
   }
-  const upstreamUrl = resolveCopilotImagesUrl(request.url, operation)
+  const upstreamUrl = resolveCopilotImagesUrl(request.url, operation, runtime)
   const response =
     typeof Bun !== "undefined" ?
       await fetch(upstreamUrl, init)
@@ -87,5 +66,6 @@ export async function forwardCopilotImages(
         dispatcher: copilotImagesDispatcher,
       } as unknown as UndiciRequestInit)) as unknown as Response)
   logCopilotRateLimits(response.headers)
+  await observeCopilotHttpQuota(response)
   return response
 }

@@ -4,11 +4,13 @@ import {
 } from "~/lib/http/request-context"
 import { Hono, type Context } from "hono"
 
-import { resolveMappedModel } from "~/lib/config"
+import { resolveMappedModel } from "@copilot-api/runtime/config"
 import { forwardError } from "~/lib/http/error"
 import { createHandlerLogger, debugJson } from "~/lib/logger"
 import { parseProviderModelAlias } from "~/lib/catalog/provider-model"
 import { resolveProviderConfig } from "~/lib/providers/provider-resolver"
+import { selectProviderConfigByUpstreamCredential } from "@copilot-api/runtime/providers/upstream-credential"
+import { setRequestUpstreamQuotaTarget } from "~/lib/providers/upstream-quota-cooldown"
 import { recordVideoResultUsage } from "~/lib/token-usage/videos"
 import { getVideoUsageJob } from "~/lib/video-settlement"
 import { createProviderProxyResponse } from "~/services/providers/provider-proxy"
@@ -79,8 +81,39 @@ async function handleVideos(
       operation === "generations" ?
         await parseGenerationRequest(c.req.raw)
       : { operation: "result", requestId: c.req.param("request_id") ?? "" }
+    const key = requestContext.getStore()?.apiKey
+    const job =
+      videoRequest.operation === "result" ?
+        await getVideoUsageJob("xai", videoRequest.requestId)
+      : undefined
+    if (key && videoRequest.operation === "result") {
+      if (job?.api_key_id ? job.api_key_id !== key.id : key.quota)
+        return c.json(
+          {
+            error: {
+              message: "Video job does not belong to this API key",
+              type: "permission_error",
+            },
+          },
+          403,
+        )
+    }
+    if (videoRequest.operation === "generations") {
+      setRequestUpstreamQuotaTarget(videoRequest.payload.model)
+    }
+    const resolvedConfig =
+      job?.oauth_account_id ?
+        await videoRouteDependencies.resolveProviderConfig("xai", undefined, {
+          oauthAccountId: job.oauth_account_id,
+        })
+      : await videoRouteDependencies.resolveProviderConfig("xai")
     const providerConfig =
-      await videoRouteDependencies.resolveProviderConfig("xai")
+      resolvedConfig ?
+        selectProviderConfigByUpstreamCredential(
+          resolvedConfig,
+          job?.upstream_credential,
+        )
+      : null
     if (!providerConfig) {
       return c.json(
         {
@@ -91,24 +124,6 @@ async function handleVideos(
         },
         404,
       )
-    }
-
-    const key = requestContext.getStore()?.apiKey
-    const job =
-      videoRequest.operation === "result" ?
-        await getVideoUsageJob(providerConfig.name, videoRequest.requestId)
-      : undefined
-    if (key && videoRequest.operation === "result") {
-      if (job ? job.api_key_id !== key.id : key.quota)
-        return c.json(
-          {
-            error: {
-              message: "Video job does not belong to this API key",
-              type: "permission_error",
-            },
-          },
-          403,
-        )
     }
     setPluginRequestActualModel(
       SUPPORTED_VIDEO_MODEL,

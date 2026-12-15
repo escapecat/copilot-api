@@ -7,13 +7,13 @@ import {
   HTTPError,
   UpstreamHeadersTimeoutError,
   UpstreamStreamInactivityTimeoutError,
-} from "./http-error"
+} from "@copilot-api/runtime/http/http-error"
 
 export {
   HTTPError,
   UpstreamHeadersTimeoutError,
   UpstreamStreamInactivityTimeoutError,
-} from "./http-error"
+} from "@copilot-api/runtime/http/http-error"
 
 export async function forwardError(
   c: Context,
@@ -87,7 +87,7 @@ export async function forwardError(
   return c.json(
     {
       error: {
-        message: (error as Error).message,
+        message: getErrorMessage(error),
         type: "error",
       },
     },
@@ -151,6 +151,18 @@ export async function forwardResponsesError(
     return await normalizeResponsesPayloadTooLargeResponse(c, error.response)
   }
   return await forwardError(c, error)
+}
+
+function getErrorMessage(error: unknown): string {
+  try {
+    if (typeof error === "object" && error !== null && "message" in error) {
+      const { message } = error
+      if (typeof message === "string") return message
+    }
+    return String(error)
+  } catch {
+    return "Unknown error"
+  }
 }
 
 const isAbortError = (error: unknown): boolean =>

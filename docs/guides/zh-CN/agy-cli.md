@@ -6,7 +6,7 @@
 
 ## 接入 copilot-api
 
-启动支持 Gemini REST 接口的 copilot-api，并启用至少一个上游模型服务。在 Desktop 的 **API Keys** 页或通过 CLI 配置一个网关 API Key，替换下方的 `your-gateway-api-key`。[安装与启动](getting-started.md) · [管理网关 API Key](cli.md#管理网关-api-key)
+启动支持 Gemini REST 接口的 copilot-api，并启用至少一个上游模型服务。在 Desktop 的 **API Keys** 页或通过 CLI 配置一个网关 API Key，替换下方的 `dummy`。[安装与启动](getting-started.md) · [管理网关 API Key](cli.md#管理网关-api-key)
 
 在当前终端设置环境变量，再从同一终端运行 `agy`。`AGY_LLM_GATEWAY_URL` 填网关根地址，`agy` 会自动拼接模型列表和推理路径。`genai` 使用 Gemini 协议。[Google 网关协议说明](https://docs.cloud.google.com/gemini/enterprise/docs/ai-developer-tools/deploy-enterprise-gateway#supported-wire-protocols)
 
@@ -14,7 +14,7 @@
 
 ```powershell
 $env:AGY_LLM_GATEWAY_URL = "http://127.0.0.1:4141"
-$env:AGY_LLM_GATEWAY_API_KEY = "your-gateway-api-key"
+$env:AGY_LLM_GATEWAY_API_KEY = "dummy"
 $env:AGY_LLM_GATEWAY_WIRE_PROTOCOL = "genai"
 
 $headers = @{ Authorization = "Bearer $env:AGY_LLM_GATEWAY_API_KEY" }
@@ -26,7 +26,7 @@ $headers = @{ Authorization = "Bearer $env:AGY_LLM_GATEWAY_API_KEY" }
 
 ```sh
 export AGY_LLM_GATEWAY_URL="http://127.0.0.1:4141"
-export AGY_LLM_GATEWAY_API_KEY="your-gateway-api-key"
+export AGY_LLM_GATEWAY_API_KEY="dummy"
 export AGY_LLM_GATEWAY_WIRE_PROTOCOL="genai"
 
 curl -fsS "$AGY_LLM_GATEWAY_URL/v1beta/models" \
@@ -88,7 +88,7 @@ AGY 可以给目录里带 `my-gemini-` 前缀的模型发送图片和 PDF。例�
 
 插件可以监控大部分 AGY 运行指标，包括模型和 Agent 状态、上下文与 Token 用量、缓存命中率、子 Agent 和 Workflow Agent 数量，以及 CLI 提供的额度。
 
-确保终端可以运行 Node.js 20 或更新版本，然后安装插件。
+确保终端可以运行 Bun（推荐，状态栏刷新更快）或 Node.js 20+，然后安装插件。
 
 ```sh
 agy plugin install https://github.com/caozhiyuan/copilot-api/tree/dev/plugin/agy/statusline

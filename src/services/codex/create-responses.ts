@@ -2,6 +2,7 @@ import { createHash } from "node:crypto"
 
 import type {
   CreateResponsesReturn,
+  ResponseErrorEvent,
   ResponseInputContent,
   ResponseInputItem,
   ResponseInputMessage,
@@ -13,18 +14,27 @@ import type {
 } from "~/lib/types/responses"
 
 import { isAntigravityUserAgent } from "~/lib/cli/antigravity"
+import { rememberUpstreamCredential } from "@copilot-api/runtime/providers/upstream-credential"
 import {
   getUpstreamTransportConfig,
   isResponsesApiWebSocketEnabled as isConfiguredResponsesApiWebSocketEnabled,
-} from "~/lib/config"
+} from "@copilot-api/runtime/config"
 import { HTTPError } from "~/lib/http/error"
 import { getResponsesContinuationSession } from "~/lib/responses-continuation"
 import {
+  decodedResponsesEvent,
   readResponsesStreamEvent,
   type ResponsesStreamChunk,
 } from "~/lib/http/responses-stream-event"
 import { FULL_MODEL_CATALOG_HEADER } from "~/lib/http/internal-headers"
-import { state } from "~/lib/state"
+import { getCodexSessionCredentials } from "~/lib/auth/codex-session-auth"
+import {
+  managedOAuthQuotaCredential,
+  observeHttpQuota,
+  observeResponsesQuota,
+  type UpstreamQuotaCredential,
+} from "~/lib/providers/upstream-quota-cooldown"
+import { state } from "@copilot-api/runtime/state"
 import {
   createWebSocketUrl,
   type PooledWebSocketRequest,
@@ -48,12 +58,13 @@ import consola from "consola"
 export { CODEX_API_BASE_URL }
 
 const CODEX_RESPONSE_METADATA_EVENT = "codex.response.metadata"
-const RESPONSE_CREATED_EVENT = "response.created"
+const RESPONSE_EVENT_PREFIX = "response."
 const CODEX_USER_AGENT_VERSION_PATTERN =
   /\bcodex(?:[-_ ][a-z0-9]+)*\/(\d+\.\d+\.\d+)(?:-[a-z0-9.-]+)?(?:\+[a-z0-9.-]+)?(?=$|[\s;)])/iu
 const CODEX_RESPONSES_LITE_HEADER = "x-openai-internal-codex-responses-lite"
 const CODEX_RESPONSES_LITE_METADATA_KEY =
   "ws_request_header_x_openai_internal_codex_responses_lite"
+const CODEX_WS_OPEN_ERROR_MESSAGE = "Failed to create codex responses websocket"
 
 type CodexResponsesWebSocketPayload = ResponsesPayload & {
   type: "response.create"
@@ -62,7 +73,20 @@ type CodexResponsesWebSocketPayload = ResponsesPayload & {
 type CodexResponsesWebSocketRequest =
   PooledWebSocketRequest<CodexResponsesWebSocketPayload>
 
+export interface CodexAuthContext {
+  accessToken: string
+  accountId: string
+}
+
+interface CodexForwardOptions {
+  auth: CodexAuthContext
+  quotaCredential?: UpstreamQuotaCredential
+  clientSignal?: AbortSignal
+  onResponseHeaders?: (headers: Headers) => void
+}
+
 interface CodexResponsesHeaderOptions {
+  auth?: CodexAuthContext
   payload?: Pick<ResponsesPayload, "model" | "service_tier">
   stream?: boolean | null
 }
@@ -139,12 +163,8 @@ const applyOpencodeCodexHeaders = (headers: Headers): void => {
   }
 }
 
-const requireCodexAuthContext = (): {
-  accessToken: string
-  accountId: string
-} => {
-  const accessToken = state.codexAccessToken
-  const accountId = state.codexAccountId
+export const requireCodexAuthContext = (): CodexAuthContext => {
+  const { codexAccessToken: accessToken, codexAccountId: accountId } = state
 
   if (!accessToken) {
     throw new Error("Codex access token is not loaded")
@@ -155,6 +175,10 @@ const requireCodexAuthContext = (): {
   }
 
   return { accessToken, accountId }
+}
+
+export async function getCodexRequestAuth(): Promise<CodexAuthContext> {
+  return (await getCodexSessionCredentials()) ?? requireCodexAuthContext()
 }
 
 export function resolveCodexResponsesUrl(
@@ -180,7 +204,7 @@ export function buildCodexResponsesHeaders(
   requestHeaders: Headers,
   options: CodexResponsesHeaderOptions = {},
 ): Headers {
-  const headers = buildCodexRequestHeaders(requestHeaders)
+  const headers = buildCodexRequestHeaders(requestHeaders, options.auth)
 
   setDefaultCodexHeader(
     headers,
@@ -199,8 +223,12 @@ export function buildCodexResponsesHeaders(
   return headers
 }
 
-export function buildCodexRequestHeaders(requestHeaders: Headers): Headers {
-  const { accessToken, accountId } = requireCodexAuthContext()
+export function buildCodexRequestHeaders(
+  requestHeaders: Headers,
+  auth: CodexAuthContext = requireCodexAuthContext(),
+): Headers {
+  const { accessToken, accountId } = auth
+  rememberUpstreamCredential("codex", accountId)
   const headers = buildForwardedCodexRequestHeaders(requestHeaders)
 
   headers.set("authorization", `Bearer ${accessToken}`)
@@ -274,8 +302,10 @@ export function prepareCodexResponsesWebSocketRequest(
   payload: ResponsesPayload,
   requestHeaders: Headers,
   baseUrl: string = CODEX_API_BASE_URL,
+  auth: CodexAuthContext = requireCodexAuthContext(),
 ): CodexResponsesWebSocketRequest {
   const headers = buildCodexResponsesWebSocketHeaders(requestHeaders, {
+    auth,
     payload,
   })
   // websocket need not x-codex-turn-state, https need this.
@@ -295,37 +325,24 @@ export function prepareCodexResponsesWebSocketRequest(
       }
       return { ...websocketPayload, client_metadata: clientMetadata }
     },
-    poolKey: buildCodexResponsesWebSocketPoolKey(payload, headers, baseUrl),
+    poolKey: buildCodexResponsesWebSocketPoolKey(
+      payload,
+      headers,
+      baseUrl,
+      auth,
+    ),
     url: buildCodexResponsesWebSocketUrl(baseUrl),
   }
 }
 
-export async function forwardCodexResponses(
-  payload: ResponsesPayload,
+async function forwardCodexResponsesOverHttp(
+  normalizedPayload: ResponsesPayload,
   requestHeaders: Headers,
-  baseUrl: string = CODEX_API_BASE_URL,
-  options: {
-    clientSignal?: AbortSignal
-    onResponseHeaders?: (headers: Headers) => void
-    transport?: ResponsesTransport
-  } = {},
+  baseUrl: string,
+  options: CodexForwardOptions,
 ): Promise<CreateResponsesReturn> {
-  consola.log(`<-- model: ${payload.model}`)
-  options.clientSignal?.throwIfAborted()
-  setPluginRequestActualModel(payload.model, "codex")
-  const transport = resolveCodexResponsesTransport(options.transport)
-  if (payload.stream && transport === "websocket") {
-    return forwardCodexResponsesOverWebSocket(
-      payload,
-      requestHeaders,
-      baseUrl,
-      options.clientSignal,
-      options.onResponseHeaders,
-    )
-  }
-
-  const normalizedPayload = normalizeCodexResponsesPayload(payload)
   const headers = buildCodexResponsesHeaders(requestHeaders, {
+    auth: options.auth,
     payload: normalizedPayload,
     stream: normalizedPayload.stream,
   })
@@ -346,16 +363,95 @@ export async function forwardCodexResponses(
   )
 
   if (!response.ok) {
+    if (options.quotaCredential)
+      await observeHttpQuota(options.quotaCredential, response)
     throw new HTTPError("Failed to create codex responses", response)
   }
 
-  options.onResponseHeaders?.(response.headers)
-
   if (normalizedPayload.stream) {
-    return createResponsesSafeStream(createResponsesHttpEventStream(response))
+    const stream = bufferCodexHttpResponseHeaders(
+      createResponsesHttpEventStream(response),
+      response.headers,
+      options.onResponseHeaders,
+    )
+    return createResponsesSafeStream(
+      options.quotaCredential ?
+        observeResponsesQuota(stream, options.quotaCredential)
+      : stream,
+      { signal: options.clientSignal },
+    )
   }
 
-  return (await response.json()) as ResponsesResult
+  const result = (await response.json()) as ResponsesResult
+  options.onResponseHeaders?.(response.headers)
+  return result
+}
+
+const bufferCodexHttpResponseHeaders = async function* (
+  source: AsyncIterable<ResponsesStreamChunk>,
+  responseHeaders: Headers,
+  onResponseHeaders?: (headers: Headers) => void,
+): AsyncGenerator<ResponsesStreamChunk, void, unknown> {
+  const bufferedHeaders = [responseHeaders]
+  let firstChunk = true
+
+  for await (const chunk of source) {
+    if (firstChunk) {
+      firstChunk = false
+      if (getCodexStreamChunkEventType(chunk) === "error") {
+        yield attachHeadersToErrorChunk(chunk, bufferedHeaders)
+        return
+      }
+      flushBufferedHeaders(bufferedHeaders, onResponseHeaders)
+    }
+
+    yield chunk
+  }
+}
+
+export async function forwardCodexResponses(
+  payload: ResponsesPayload,
+  requestHeaders: Headers,
+  baseUrl: string = CODEX_API_BASE_URL,
+  options: {
+    auth?: CodexAuthContext
+    clientSignal?: AbortSignal
+    onResponseHeaders?: (headers: Headers) => void
+    transport?: ResponsesTransport
+  } = {},
+): Promise<CreateResponsesReturn> {
+  consola.log(`<-- model: ${payload.model}`)
+  options.clientSignal?.throwIfAborted()
+  setPluginRequestActualModel(payload.model, "codex")
+  const auth = options.auth ?? (await getCodexRequestAuth())
+  const forwarding = {
+    ...options,
+    auth,
+    quotaCredential: managedOAuthQuotaCredential("codex", auth.accountId, {
+      model: payload.model,
+      serviceTier: payload.service_tier ?? undefined,
+    }),
+  }
+  const transport = resolveCodexResponsesTransport(options.transport)
+
+  if (payload.stream && transport === "websocket") {
+    const stream = forwardCodexResponsesOverWebSocket(
+      payload,
+      requestHeaders,
+      baseUrl,
+      forwarding,
+    )
+    return forwarding.quotaCredential ?
+        observeResponsesQuota(stream, forwarding.quotaCredential)
+      : stream
+  }
+
+  return await forwardCodexResponsesOverHttp(
+    normalizeCodexResponsesPayload(payload),
+    requestHeaders,
+    baseUrl,
+    forwarding,
+  )
 }
 
 const normalizeCodexResponsesPayload = (
@@ -506,11 +602,11 @@ const buildCodexResponsesWebSocketPoolKey = (
   payload: ResponsesPayload,
   headers: Record<string, string>,
   baseUrl: string,
+  auth: CodexAuthContext,
 ): string => {
+  const { accessToken, accountId } = auth
   const authFingerprint = createHash("sha256")
-    .update(
-      `${state.codexAccessToken ?? "missing-token"}:${state.codexAccountId ?? "missing-account"}`,
-    )
+    .update(`${accessToken}:${accountId}`)
     .digest("hex")
     .slice(0, 16)
   const affinityKey =
@@ -541,14 +637,14 @@ const forwardCodexResponsesOverWebSocket = (
   payload: ResponsesPayload,
   requestHeaders: Headers,
   baseUrl: string,
-  clientSignal?: AbortSignal,
-  onResponseHeaders?: (headers: Headers) => void,
+  { auth, clientSignal, onResponseHeaders }: CodexForwardOptions,
 ): ResponsesStream => {
   const continuationSession = getResponsesContinuationSession()
   const websocketRequest = prepareCodexResponsesWebSocketRequest(
     payload,
     requestHeaders,
     baseUrl,
+    auth,
   )
   // The Codex client uses the interrupt frame with Responses Lite.
   if (
@@ -564,6 +660,53 @@ const forwardCodexResponsesOverWebSocket = (
     onResponseHeaders,
     continuationSession,
   )
+}
+
+function attachHeadersToErrorChunk(
+  chunk: ResponsesStreamChunk,
+  bufferedHeaders: Array<Headers>,
+): ResponsesStreamChunk {
+  if (bufferedHeaders.length === 0) {
+    return chunk
+  }
+  const parsed = readResponsesStreamEvent(chunk)
+  if (!parsed || parsed.type !== "error") {
+    return chunk
+  }
+  const mergedHeaders: Record<string, string> = {}
+  for (const headers of bufferedHeaders) {
+    for (const [name, value] of headers) {
+      mergedHeaders[name] = value
+    }
+  }
+  if (parsed.headers) {
+    Object.assign(mergedHeaders, parsed.headers)
+  }
+  const updatedEvent: ResponseErrorEvent = {
+    ...parsed,
+    headers: mergedHeaders,
+  }
+  return {
+    ...chunk,
+    data: JSON.stringify(updatedEvent),
+    [decodedResponsesEvent]: updatedEvent,
+  }
+}
+
+function getCodexStreamChunkEventType(
+  chunk: ResponsesStreamChunk,
+): string | undefined {
+  if (typeof chunk.event === "string" && chunk.event.length > 0) {
+    return chunk.event
+  }
+  try {
+    const parsed = readResponsesStreamEvent(chunk) as {
+      type?: unknown
+    } | null
+    return typeof parsed?.type === "string" ? parsed.type : undefined
+  } catch {
+    return undefined
+  }
 }
 
 const createCodexResponsesWebSocketStream = (
@@ -583,7 +726,7 @@ const createCodexResponsesWebSocketStream = (
             maxBufferedBytes: transportConfig.websocketMaxBufferedBytes,
             maxBufferedMessages: transportConfig.websocketMaxBufferedMessages,
             getTerminalDisposition: getResponsesStreamTerminalDisposition,
-            openErrorMessage: "Failed to create codex responses websocket",
+            openErrorMessage: CODEX_WS_OPEN_ERROR_MESSAGE,
             openTimeoutMs: transportConfig.websocketOpenTimeoutMs,
             poolIdleTimeoutMs: transportConfig.websocketPoolIdleTimeoutMs,
             streamInactivityTimeoutMs:
@@ -602,13 +745,25 @@ const createCodexResponsesWebSocketStream = (
       ),
       clientSignal,
     ),
+    { signal: clientSignal },
   )
+}
+
+function flushBufferedHeaders(
+  bufferedHeaders: Array<Headers>,
+  onResponseHeaders?: (headers: Headers) => void,
+): void {
+  for (const headers of bufferedHeaders) {
+    onResponseHeaders?.(headers)
+  }
+  bufferedHeaders.length = 0
 }
 
 const filterCodexResponsesWebSocketMetadata = async function* (
   source: AsyncIterable<ResponsesStreamChunk>,
   onResponseHeaders?: (headers: Headers) => void,
 ): AsyncGenerator<ResponsesStreamChunk, void, unknown> {
+  const bufferedHeaders: Array<Headers> = []
   const pendingChunks: Array<ResponsesStreamChunk> = []
   let responseStarted = false
 
@@ -616,18 +771,25 @@ const filterCodexResponsesWebSocketMetadata = async function* (
     const metadataHeaders = getCodexResponseMetadataHeaders(chunk)
     if (metadataHeaders !== undefined) {
       if (!responseStarted) {
-        onResponseHeaders?.(metadataHeaders)
+        bufferedHeaders.push(metadataHeaders)
       }
       continue
     }
 
     if (!responseStarted) {
-      if (chunk.event !== RESPONSE_CREATED_EVENT) {
+      const eventType = getCodexStreamChunkEventType(chunk)
+      if (eventType === "error") {
+        pendingChunks.length = 0
+        yield attachHeadersToErrorChunk(chunk, bufferedHeaders)
+        return
+      }
+      if (!eventType?.startsWith(RESPONSE_EVENT_PREFIX)) {
         pendingChunks.push(chunk)
         continue
       }
 
       responseStarted = true
+      flushBufferedHeaders(bufferedHeaders, onResponseHeaders)
       for (const pendingChunk of pendingChunks) {
         yield pendingChunk
       }
@@ -637,6 +799,9 @@ const filterCodexResponsesWebSocketMetadata = async function* (
     yield chunk
   }
 
+  if (pendingChunks.length > 0) {
+    flushBufferedHeaders(bufferedHeaders, onResponseHeaders)
+  }
   for (const pendingChunk of pendingChunks) {
     yield pendingChunk
   }

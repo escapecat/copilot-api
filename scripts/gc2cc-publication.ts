@@ -462,8 +462,7 @@ export function reconcilePublication(github: GitHub, version: string): string {
     if (runs.workflow_runs.some((run) => run.status !== "completed"))
       return "wait-for-active-publication"
     let selected:
-      | { run: Run; artifact: Artifact; manifest: Publication }
-      | undefined
+      { run: Run; artifact: Artifact; manifest: Publication } | undefined
     let downloaded = 0
     for (const run of runs.workflow_runs) {
       if (run.status !== "completed" || run.conclusion !== "failure") continue

@@ -1,5 +1,10 @@
 // Anthropic API Types
 
+export interface AnthropicSafeguard {
+  type: string
+  classifier_context?: unknown
+}
+
 export interface AnthropicMessagesPayload {
   model: string
   messages: Array<AnthropicInputMessage>
@@ -29,6 +34,7 @@ export interface AnthropicMessagesPayload {
   metadata?: {
     user_id?: string
   }
+  safeguards?: Array<AnthropicSafeguard>
   temperature?: number
 }
 
@@ -113,9 +119,7 @@ export type AnthropicUserContentBlock =
   | AnthropicToolResultBlock
 
 export type AnthropicAssistantContentBlock =
-  | AnthropicTextBlock
-  | AnthropicToolUseBlock
-  | AnthropicThinkingBlock
+  AnthropicTextBlock | AnthropicToolUseBlock | AnthropicThinkingBlock
 
 export interface AnthropicUserMessage {
   role: "user"
@@ -179,13 +183,11 @@ export interface AnthropicWebSearchToolResultBlock {
   type: "web_search_tool_result"
   tool_use_id: string
   content:
-    | Array<AnthropicWebSearchResultItem>
-    | AnthropicWebSearchToolResultErrorBlock
+    Array<AnthropicWebSearchResultItem> | AnthropicWebSearchToolResultErrorBlock
 }
 
 export type AnthropicWebSearchContentBlock =
-  | AnthropicServerToolUseBlock
-  | AnthropicWebSearchToolResultBlock
+  AnthropicServerToolUseBlock | AnthropicWebSearchToolResultBlock
 
 export interface AnthropicUsage {
   cost?: number
@@ -204,12 +206,11 @@ export interface CopilotUsage {
 }
 
 export type AnthropicResponseContentBlock =
-  | AnthropicAssistantContentBlock
-  | AnthropicWebSearchContentBlock
+  AnthropicAssistantContentBlock | AnthropicWebSearchContentBlock
 
 export interface AnthropicResponse<
-  TContentBlock extends
-    AnthropicResponseContentBlock = AnthropicResponseContentBlock,
+  TContentBlock extends AnthropicResponseContentBlock =
+    AnthropicResponseContentBlock,
 > {
   id: string
   type: "message"

@@ -13,6 +13,7 @@ import type {
   AnthropicMessagesPayload,
   AnthropicResponse,
 } from "~/lib/types/anthropic"
+import type { ChatCompletionsPayload } from "~/lib/types/chat-completions"
 import type {
   ResponsesPayload,
   ResponsesResult,
@@ -65,11 +66,10 @@ const createReasoningResult = (
 const getMessageBlocks = (
   payload: AnthropicMessagesPayload | undefined,
 ): Array<Record<string, unknown>> =>
-  payload?.messages.flatMap(
-    (message): Array<Record<string, unknown>> =>
-      Array.isArray(message.content) ?
-        (message.content as unknown as Array<Record<string, unknown>>)
-      : [],
+  payload?.messages.flatMap((message): Array<Record<string, unknown>> =>
+    Array.isArray(message.content) ?
+      (message.content as unknown as Array<Record<string, unknown>>)
+    : [],
   ) ?? []
 
 const getThinkingSignatures = (
@@ -93,16 +93,14 @@ const createMessagesResponse = (
     usage: { input_tokens: 8, output_tokens: 2 },
   })
 
-const { state } = await import("~/lib/state")
+const { state } = await import("@copilot-api/runtime/state")
 const { closeUsageStore } = await import("~/lib/token-usage")
 const { traceIdMiddleware } = await import("~/lib/http/trace")
 const { tokenUsageRoute } = await import("~/routes/token-usage/route")
-const { responsesHandlerDependencies } = await import(
-  "~/routes/responses/handler"
-)
-const { responsesMessagesDependencies } = await import(
-  "~/routes/responses/messages-handler"
-)
+const { responsesHandlerDependencies } =
+  await import("~/routes/responses/handler")
+const { responsesMessagesDependencies } =
+  await import("~/routes/responses/messages-handler")
 const { responsesRoutes } = await import("~/routes/responses/route")
 const { taskTitleDependencies } = await import("~/routes/responses/task-title")
 const { normalizeResponsesReasoningContext, responsesUtilsDependencies } =
@@ -176,8 +174,9 @@ beforeEach(async () => {
   responsesHandlerDependencies.createResponses = createResponses
   responsesHandlerDependencies.findEndpointModel = (model) =>
     state.models?.data.find((candidate) => candidate.id === model)
+  responsesHandlerDependencies.getResponsesImageSoftLimit = () => 45
   responsesHandlerDependencies.isResponsesApiWebSearchEnabled = () => true
-  responsesHandlerDependencies.resolveMappedModel = (model) => model
+  responsesHandlerDependencies.resolveMappedModelTargets = (model) => [model]
   responsesUtilsDependencies.getModelResponsesApiCompactThreshold = () =>
     undefined
   responsesUtilsDependencies.isContextManagementEnabledForMessages = () => true
@@ -521,8 +520,9 @@ describe("Responses reasoning context normalization", () => {
         object: "list",
         data: [endpointModel],
       } as typeof state.models
-      responsesHandlerDependencies.resolveMappedModel = (model) =>
-        model === scenario.requestedModel ? scenario.mappedModel : model
+      responsesHandlerDependencies.resolveMappedModelTargets = (model) => [
+        model === scenario.requestedModel ? scenario.mappedModel : model,
+      ]
       responsesHandlerDependencies.findEndpointModel = (model) =>
         model === scenario.mappedModel ?
           (endpointModel as NonNullable<typeof state.models>["data"][number])
@@ -647,8 +647,9 @@ describe("Codex task title model routing on Responses", () => {
 
   test("keeps request tools without remapping the configured small model", async () => {
     taskTitleDependencies.getSmallModelForProvider = () => "gpt-small"
-    responsesHandlerDependencies.resolveMappedModel = (model) =>
-      model === "gpt-small" ? "gpt-test" : model
+    responsesHandlerDependencies.resolveMappedModelTargets = (model) => [
+      model === "gpt-small" ? "gpt-test" : model,
+    ]
     const tools = [
       {
         type: "function",
@@ -685,6 +686,147 @@ describe("Codex task title model routing on Responses", () => {
       ...titleInput,
     ])
   })
+})
+
+describe("Codex Responses via Copilot Chat Completions request size", () => {
+  test.each([
+    {
+      imageMiB: 3,
+      stream: false,
+      compaction: false,
+      forwarded: true,
+      nonCodex: false,
+    },
+    {
+      imageMiB: 4,
+      stream: false,
+      compaction: false,
+      forwarded: false,
+      nonCodex: false,
+    },
+    {
+      imageMiB: 4,
+      stream: true,
+      compaction: false,
+      forwarded: false,
+      nonCodex: false,
+    },
+    {
+      imageMiB: 4,
+      stream: false,
+      compaction: true,
+      forwarded: true,
+      nonCodex: false,
+    },
+    {
+      imageMiB: 5,
+      stream: false,
+      compaction: true,
+      forwarded: false,
+      nonCodex: false,
+    },
+    {
+      imageMiB: 4,
+      stream: false,
+      compaction: false,
+      forwarded: true,
+      nonCodex: true,
+    },
+  ])(
+    "handles $imageMiB MiB image (stream: $stream, compact: $compaction, non-Codex: $nonCodex)",
+    async ({ imageMiB, stream, compaction, forwarded, nonCodex }) => {
+      state.models = {
+        object: "list",
+        data: [
+          {
+            capabilities: { limits: {}, supports: {} },
+            id: "gemini-test",
+            supported_endpoints: ["/chat/completions"],
+          },
+        ],
+      } as typeof state.models
+      const upstream = spyOn(globalThis, "fetch").mockResolvedValue(
+        Response.json({
+          id: "chatcmpl-test",
+          model: "gemini-test",
+          choices: [
+            {
+              message: { content: "Summary", role: "assistant" },
+              finish_reason: "stop",
+            },
+          ],
+          usage: { prompt_tokens: 10, completion_tokens: 1 },
+        }),
+      )
+      try {
+        const imageUrl = `data:image/png;base64,${"A".repeat(imageMiB * 1024 * 1024)}`
+        const response = await createApp().request("/v1/responses", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "user-agent": nonCodex ? "test-client" : "Codex/0.173.0",
+          },
+          body: JSON.stringify({
+            model: "gemini-test",
+            stream,
+            input: [
+              {
+                role: "user",
+                content: [{ type: "input_image", image_url: imageUrl }],
+              },
+              ...(compaction ? [{ type: "compaction_trigger" }] : []),
+            ],
+          }),
+        })
+        if (forwarded) {
+          expect(response.status).toBe(200)
+          expect(upstream).toHaveBeenCalledTimes(1)
+          const [url, init] = upstream.mock.calls[0]
+          expect(
+            typeof url === "string" && url.endsWith("/chat/completions"),
+          ).toBe(true)
+          expect(typeof init?.body).toBe("string")
+          const forwardedPayload = JSON.parse(
+            init?.body as string,
+          ) as ChatCompletionsPayload
+          const imageUrls = forwardedPayload.messages.flatMap((message) =>
+            Array.isArray(message.content) ?
+              message.content.flatMap((part) =>
+                part.type === "image_url" ? [part.image_url.url] : [],
+              )
+            : [],
+          )
+          expect(imageUrls).toEqual([imageUrl])
+        } else if (stream) {
+          expect(response.status).toBe(200)
+          const events = (await response.text())
+            .split("\n")
+            .filter((line) => line.startsWith("data: "))
+            .map((line) => JSON.parse(line.slice(6)) as ResponseStreamEvent)
+          expect(events.map((event) => event.type)).toEqual([
+            "error",
+            "response.failed",
+          ])
+          expect(events[1]).toMatchObject({
+            response: { error: { code: "context_length_exceeded" } },
+          })
+          expect(upstream).not.toHaveBeenCalled()
+        } else {
+          expect(response.status).toBe(400)
+          const body = (await response.json()) as {
+            error: { message: string }
+          }
+          expect(body).toMatchObject({
+            error: { code: "context_length_exceeded", param: "input" },
+          })
+          expect(body.error.message).toContain(compaction ? "5 MiB" : "4 MiB")
+          expect(upstream).not.toHaveBeenCalled()
+        }
+      } finally {
+        upstream.mockRestore()
+      }
+    },
+  )
 })
 
 describe("responses injected page context", () => {
@@ -1387,6 +1529,130 @@ describe("responses handler token usage", () => {
     expect(handleMessages).toHaveBeenCalledTimes(1)
   })
 
+  test("routes non-gpt models with native Responses support through the Messages adapter for OpenCode clients without Codex tool tips", async () => {
+    state.models = {
+      object: "list",
+      data: [
+        {
+          capabilities: {
+            family: "grok",
+            limits: { max_prompt_tokens: 128000 },
+            object: "model_capabilities",
+            supports: { tool_calls: true },
+            tokenizer: "o200k_base",
+            type: "chat",
+          },
+          id: "grok-code-fast-1",
+          model_picker_enabled: true,
+          name: "Grok Code Fast 1",
+          object: "model",
+          preview: false,
+          supported_endpoints: ["/responses"],
+          vendor: "xai",
+          version: "test",
+        },
+      ],
+    }
+    const handleMessages = mock(
+      (_context: Context, _payload: AnthropicMessagesPayload) =>
+        Promise.resolve(
+          Response.json({
+            content: [{ type: "text", text: "hi" }],
+            id: "msg-opencode-native",
+            model: "grok-code-fast-1",
+            role: "assistant",
+            stop_reason: "end_turn",
+            stop_sequence: null,
+            type: "message",
+            usage: { input_tokens: 4, output_tokens: 2 },
+          }),
+        ),
+    )
+    responsesMessagesDependencies.handleCompletionPayload = handleMessages
+
+    const response = await createApp().request("/v1/responses", {
+      body: JSON.stringify({
+        model: "grok-code-fast-1",
+        instructions: "Base instructions",
+        input: "hello",
+      }),
+      headers: {
+        "content-type": "application/json",
+        "user-agent": "opencode/2.0.24",
+      },
+      method: "POST",
+    })
+
+    expect(response.status).toBe(200)
+    expect(createResponses).not.toHaveBeenCalled()
+    expect(handleMessages).toHaveBeenCalledTimes(1)
+    expect(handleMessages.mock.calls[0]?.[1].system).toEqual([
+      {
+        type: "text",
+        text: "Base instructions",
+        cache_control: { type: "ephemeral" },
+      },
+    ])
+  })
+
+  test("keeps gpt-prefixed chat fallback working for OpenCode clients when Responses endpoint is unavailable", async () => {
+    state.models = {
+      object: "list",
+      data: [
+        {
+          capabilities: {
+            family: "gpt",
+            limits: { max_prompt_tokens: 128000 },
+            object: "model_capabilities",
+            supports: { tool_calls: true },
+            tokenizer: "o200k_base",
+            type: "chat",
+          },
+          id: "gpt-4.1",
+          model_picker_enabled: true,
+          name: "GPT 4.1",
+          object: "model",
+          preview: false,
+          supported_endpoints: ["/chat/completions"],
+          vendor: "openai",
+          version: "test",
+        },
+      ],
+    }
+    const handleMessages = mock(
+      (_context: Context, _payload: AnthropicMessagesPayload) =>
+        Promise.resolve(
+          Response.json({
+            content: [{ type: "text", text: "hi" }],
+            id: "msg-opencode-gpt41",
+            model: "gpt-4.1",
+            role: "assistant",
+            stop_reason: "end_turn",
+            stop_sequence: null,
+            type: "message",
+            usage: { input_tokens: 4, output_tokens: 2 },
+          }),
+        ),
+    )
+    responsesMessagesDependencies.handleCompletionPayload = handleMessages
+
+    const response = await createApp().request("/v1/responses", {
+      body: JSON.stringify({
+        model: "gpt-4.1",
+        input: "hello",
+      }),
+      headers: {
+        "content-type": "application/json",
+        "user-agent": "opencode/2.0.24",
+      },
+      method: "POST",
+    })
+
+    expect(response.status).toBe(200)
+    expect(createResponses).not.toHaveBeenCalled()
+    expect(handleMessages).toHaveBeenCalledTimes(1)
+  })
+
   test("injects tool call tips into the Messages adapter only for Codex clients", async () => {
     state.models = {
       object: "list",
@@ -1467,6 +1733,9 @@ describe("responses handler token usage", () => {
     expect(codexDeepSeekResponse.status).toBe(200)
     expect(otherResponse.status).toBe(200)
     expect(handleMessages).toHaveBeenCalledTimes(3)
+    expect(MESSAGES_TOOL_CALL_TIPS).toContain(
+      "Do not call `notify()` in `functions.exec` scripts.",
+    )
     expect(handleMessages.mock.calls[0]?.[1].system).toEqual([
       {
         type: "text",
@@ -1717,9 +1986,7 @@ describe("responses handler token usage", () => {
       expect(createResponses).toHaveBeenCalledTimes(1)
       expect(
         createResponses.mock.calls[0][0].reasoning as
-          | { effort?: string; summary?: string | null }
-          | null
-          | undefined,
+          { effort?: string; summary?: string | null } | null | undefined,
       ).toEqual({
         effort: expectedEffort,
         summary: "auto",
@@ -2537,6 +2804,114 @@ describe("responses handler token usage", () => {
       },
     ])
   })
+
+  const imageInput = (count: number, compaction = false) => {
+    const image = {
+      image_url: `data:image/png;base64,${"A".repeat(8)}`,
+      type: "input_image",
+    }
+    return [
+      { content: [image, image], role: "user" },
+      {
+        call_id: "call_1",
+        output: Array.from({ length: count - 2 }, () => image),
+        type: "custom_tool_call_output",
+      },
+      ...(compaction ? [{ type: "compaction_trigger" }] : []),
+    ]
+  }
+
+  test("fails a streamed request with 45 input images as context_length_exceeded", async () => {
+    const response = await createApp().request("/v1/responses", {
+      body: JSON.stringify({
+        input: imageInput(45),
+        model: "gpt-test",
+        stream: true,
+      }),
+      headers: { "content-type": "application/json" },
+      method: "POST",
+    })
+
+    expect(response.status).toBe(200)
+    const events = (await response.text())
+      .split("\n")
+      .filter((line) => line.startsWith("data: "))
+      .map((line) => JSON.parse(line.slice(6)) as ResponseStreamEvent)
+    expect(events.map((event) => event.type)).toEqual([
+      "error",
+      "response.failed",
+    ])
+    const failed = events[1]
+    expect(failed.type === "response.failed" && failed.response.error).toEqual({
+      code: "context_length_exceeded",
+      message: expect.stringContaining("has 45 images") as unknown as string,
+    })
+    expect(createResponses).not.toHaveBeenCalled()
+  })
+
+  test("rejects a non-streaming request with 45 input images with HTTP 400", async () => {
+    const response = await createApp().request("/v1/responses", {
+      body: JSON.stringify({ input: imageInput(45), model: "gpt-test" }),
+      headers: { "content-type": "application/json" },
+      method: "POST",
+    })
+
+    expect(response.status).toBe(400)
+    expect(await response.json()).toMatchObject({
+      error: { code: "context_length_exceeded", type: "invalid_request_error" },
+    })
+    expect(createResponses).not.toHaveBeenCalled()
+  })
+
+  test("applies the configured image threshold inclusively and exempts compaction", async () => {
+    createResponses.mockImplementation((payload) =>
+      Promise.resolve(createResponsesResult(payload.model)),
+    )
+    const app = createApp()
+    const send = (images: number, compact = false) =>
+      app.request("/v1/responses", {
+        body: JSON.stringify({
+          input: imageInput(images, compact),
+          model: "gpt-test",
+        }),
+        headers: { "content-type": "application/json" },
+        method: "POST",
+      })
+
+    responsesHandlerDependencies.getResponsesImageSoftLimit = () => 52
+    expect((await send(51)).status).toBe(200)
+    responsesHandlerDependencies.getResponsesImageSoftLimit = () => 3
+    const blocked = await send(3)
+    expect(blocked.status).toBe(400)
+    expect(await blocked.text()).toContain("responsesImageSoftLimit: 3")
+    expect((await send(4)).status).toBe(400)
+    expect((await send(4, true)).status).toBe(200)
+    expect(createResponses).toHaveBeenCalledTimes(2)
+  })
+
+  test.each([
+    { compaction: false, images: 44 },
+    { compaction: true, images: 49 },
+  ])(
+    "forwards $images input images (compaction trigger: $compaction)",
+    async ({ compaction, images }) => {
+      createResponses.mockImplementation((payload) =>
+        Promise.resolve(createResponsesResult(payload.model)),
+      )
+
+      const response = await createApp().request("/v1/responses", {
+        body: JSON.stringify({
+          input: imageInput(images, compaction),
+          model: "gpt-test",
+        }),
+        headers: { "content-type": "application/json" },
+        method: "POST",
+      })
+
+      expect(response.status).toBe(200)
+      expect(createResponses).toHaveBeenCalledTimes(1)
+    },
+  )
 
   test("enables vision header option when input images appear only in tool call outputs", async () => {
     createResponses.mockImplementation((payload) =>

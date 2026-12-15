@@ -128,6 +128,18 @@ describe("Responses Lite to Messages translation", () => {
     expect(JSON.stringify(payload)).toBe(original)
   })
 
+  test("ignores configuration updates while preserving surrounding messages", () => {
+    const first = { role: "user" as const, content: "Hello" }
+    const next = { role: "assistant" as const, content: "Hi" }
+    const { messagesPayload } = translate({
+      input: [first, { type: "configuration_update" }, next],
+    })
+
+    expect(messagesPayload.messages).toEqual(
+      translate({ input: [first, next] }).messagesPayload.messages,
+    )
+  })
+
   test("includes yielded execution resume guidance in tool call tips", () => {
     expect(MESSAGES_TOOL_CALL_TIPS).toContain(
       "- Yielded execution is not truncated output. Resume a running `cell_id` with `functions.wait` (tool name: `wait`), and a live `session_id` with `tools.write_stdin`, until the command reaches a terminal result.",

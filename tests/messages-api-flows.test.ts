@@ -1,5 +1,6 @@
-import { afterEach, beforeEach, expect, mock, test } from "bun:test"
+import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test"
 import { Hono } from "hono"
+import { createFallbackModel } from "~/lib/catalog/provider-model"
 import { HTTPError } from "~/lib/http/error"
 import { requestContext } from "~/lib/http/request-context"
 
@@ -7,7 +8,7 @@ import type {
   AnthropicMessagesPayload,
   AnthropicResponse,
 } from "~/lib/types/anthropic"
-import type { Model } from "~/lib/types/models"
+import type { Model } from "@copilot-api/core/types/models"
 import type {
   ChatCompletionChunk,
   ChatCompletionResponse,
@@ -23,11 +24,12 @@ import type {
   ResponsesTransport,
 } from "~/lib/types/responses"
 
-import { COMPACT_REQUEST } from "~/lib/http/compact"
-import { installModelsDevCatalog } from "~/lib/catalog/models-dev-cache"
+import { COMPACT_REQUEST } from "@copilot-api/runtime/http/compact"
+import { state } from "@copilot-api/runtime/state"
+import { installModelsDevCatalog } from "@copilot-api/runtime/catalog/models-dev-cache"
 import { closeUsageStore, getTokenUsageEventsPage } from "~/lib/token-usage"
 
-import { modelsDevCatalogFixture } from "./fixtures/models-dev-catalog"
+import { modelsDevCatalogFixture } from "@copilot-api/runtime/testing/models-dev-catalog"
 
 import { createResponsesResult } from "./fixtures/responses"
 
@@ -139,6 +141,45 @@ afterEach(async () => {
   await closeUsageStore()
   Reflect.deleteProperty(process.env, DB_PATH_ENV)
 })
+
+const updatesBeta = "thinking-display-updates-2026-08-18"
+
+test.each([
+  {
+    beta: `unknown, ${updatesBeta} ,other`,
+    display: "updates",
+    expected: "updates",
+  },
+  { beta: undefined, display: "updates", expected: "summarized" },
+  { beta: `${updatesBeta}-other`, display: "updates", expected: "summarized" },
+  { beta: updatesBeta, display: "omitted", expected: "summarized" },
+  { beta: updatesBeta, display: undefined, expected: "summarized" },
+])(
+  "gates adaptive thinking updates on an explicit display and beta %j",
+  async ({ beta, display, expected }) => {
+    const selectedModel = createFallbackModel("claude-opus-4.8")
+    selectedModel.capabilities.supports.adaptive_thinking = true
+    await handleWithMessagesApi(
+      createContext(),
+      {
+        model: selectedModel.id,
+        max_tokens: 128,
+        messages: [{ role: "user", content: "hello" }],
+        thinking: display ? { type: "adaptive", display } : undefined,
+      },
+      {
+        logger,
+        selectedModel,
+        requestId: "thinking-updates",
+        anthropicBetaHeader: beta,
+      },
+    )
+    expect(createMessages.mock.calls[0][0].thinking).toEqual({
+      type: "adaptive",
+      display: expected,
+    })
+  },
+)
 
 test("Messages flow passes the inbound anthropic-version to the Copilot request", async () => {
   const app = new Hono()
@@ -1036,17 +1077,16 @@ test("messages Messages flow forwards an upstream error event without appending 
     error: { message: "overloaded", type: "overloaded_error" },
     type: "error",
   })
-  createMessages.mockImplementationOnce(
-    (): Promise<CreateMessagesReturn> =>
-      Promise.resolve(
-        createMessagesStream([
-          {
-            event: "error",
-            data: upstreamError,
-          },
-          // The stream ends here without message_stop.
-        ]) as unknown as CreateMessagesReturn,
-      ),
+  createMessages.mockImplementationOnce((): Promise<CreateMessagesReturn> =>
+    Promise.resolve(
+      createMessagesStream([
+        {
+          event: "error",
+          data: upstreamError,
+        },
+        // The stream ends here without message_stop.
+      ]) as unknown as CreateMessagesReturn,
+    ),
   )
 
   const payload: AnthropicMessagesPayload = {
@@ -1132,6 +1172,33 @@ test("messages Messages flow ends without an error event on normal completion", 
   expect(eventTypes).not.toContain("error")
 })
 
+test("logs the full non-streaming Messages result in verbose mode", async () => {
+  const result = createMessagesResult("claude-haiku-5.5")
+  result.content = [{ type: "text", text: "x".repeat(500) }]
+  createMessages.mockResolvedValueOnce(result)
+  const debug = spyOn(logger, "debug")
+  const verbose = state.verbose
+  try {
+    state.verbose = true
+    await handleWithMessagesApi(
+      createContext(),
+      {
+        model: result.model,
+        max_tokens: 128,
+        messages: [{ role: "user", content: "hello" }],
+      },
+      { logger, requestId: "log-result" },
+    )
+    expect(debug).toHaveBeenCalledWith(
+      "Non-streaming Messages result:",
+      JSON.stringify(result),
+    )
+  } finally {
+    state.verbose = verbose
+    debug.mockRestore()
+  }
+})
+
 test("messages Messages flow records Copilot AIU from non-streaming response", async () => {
   createMessages.mockImplementationOnce(
     (payload: AnthropicMessagesPayload): Promise<CreateMessagesReturn> => {
@@ -1206,28 +1273,46 @@ test("messages Responses flow uses websocket transport by default for dual-endpo
   expect(capturedResponsesOptions?.transport).toBe("websocket")
 })
 
-test("messages Responses flow adds context management by default", async () => {
-  const payload: AnthropicMessagesPayload = {
-    max_tokens: 128,
-    messages: [{ role: "user", content: "hello" }],
-    model: "gpt-test",
-  }
+test.each([false, true])(
+  "messages Responses context management with safeguards review %s",
+  async (safeguardsReview) => {
+    const payload: AnthropicMessagesPayload = {
+      max_tokens: 128,
+      messages: [{ role: "user", content: "hello" }],
+      model: "gpt-test",
+    }
 
-  const response = await handleWithResponsesApi(createContext(), payload, {
-    logger,
-    requestId: "request-1",
-    selectedModel: createModel(["/responses"]),
-  })
+    const response = await requestContext.run(
+      {
+        traceId: "review-context",
+        startTime: Date.now(),
+        userAgent: "test",
+        sessionAffinity: undefined,
+        parentSessionId: undefined,
+        safeguardsReview,
+      },
+      () =>
+        handleWithResponsesApi(createContext(), payload, {
+          logger,
+          requestId: "request-1",
+          selectedModel: createModel(["/responses"]),
+        }),
+    )
 
-  expect(response.status).toBe(200)
-  expect(createResponses).toHaveBeenCalledTimes(1)
-  expect(capturedResponsesPayload?.context_management).toEqual([
-    {
-      type: "compaction",
-      compact_threshold: 108800,
-    },
-  ])
-})
+    expect(response.status).toBe(200)
+    expect(createResponses).toHaveBeenCalledTimes(1)
+    expect(capturedResponsesPayload?.context_management).toEqual(
+      safeguardsReview ? undefined : (
+        [
+          {
+            type: "compaction",
+            compact_threshold: 108800,
+          },
+        ]
+      ),
+    )
+  },
+)
 
 test("messages Responses flow disables context management for gpt-5.6 models", async () => {
   const payload: AnthropicMessagesPayload = {
@@ -1851,6 +1936,87 @@ test("messages API flows only apply schema conversion and capability checks when
     }),
   )
 })
+
+test.each([false, true])(
+  "messages Chat Completions stream handles trailing finish-chunk signature with omitTrailingThinkingSignature=%s",
+  async (omitTrailingThinkingSignature) => {
+    createChatCompletions.mockImplementationOnce(
+      () =>
+        Promise.resolve(
+          createChatCompletionsStream([
+            {
+              id: "cmpl-gemini-flow",
+              object: "chat.completion.chunk",
+              created: 0,
+              model: "gemini-4-argon",
+              choices: [
+                {
+                  index: 0,
+                  delta: { role: "assistant", content: "Pong!" },
+                  finish_reason: null,
+                  logprobs: null,
+                },
+              ],
+            },
+            {
+              id: "cmpl-gemini-flow",
+              object: "chat.completion.chunk",
+              created: 0,
+              model: "gemini-4-argon",
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    content: null,
+                    reasoning_opaque: "gemini-signature",
+                  },
+                  finish_reason: "stop",
+                  logprobs: null,
+                },
+              ],
+            },
+            "[DONE]",
+          ]),
+        ) as unknown as Promise<ChatCompletionResponse>,
+    )
+
+    const app = new Hono()
+    app.post("/", (c) =>
+      handleWithChatCompletions(
+        c,
+        {
+          model: "gemini-4-argon",
+          max_tokens: 128,
+          stream: true,
+          messages: [{ role: "user", content: "Say pong" }],
+        },
+        {
+          logger,
+          requestId: `req-gemini-sig-${String(omitTrailingThinkingSignature)}`,
+          omitTrailingThinkingSignature,
+        },
+      ),
+    )
+
+    const response = await app.request("/", { method: "POST" })
+    expect(response.status).toBe(200)
+    const events = parseSseEvents(await response.text()).map(
+      (event) =>
+        JSON.parse(event.data) as {
+          type: string
+          content_block?: { type: string }
+        },
+    )
+    const blockTypes = events
+      .filter((event) => event.type === "content_block_start")
+      .map((event) => event.content_block?.type)
+
+    expect(blockTypes).toEqual(
+      omitTrailingThinkingSignature ? ["text"] : ["text", "thinking"],
+    )
+    expect(events.at(-1)).toEqual({ type: "message_stop" })
+  },
+)
 
 const createModel = (
   supportedEndpoints: Array<string>,

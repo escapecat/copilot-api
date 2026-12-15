@@ -1,35 +1,71 @@
 import { Worker } from "node:worker_threads"
 
-import type { ApiKeyQuotaBucket } from "../types/api-key"
+import type { UpstreamQuotaTarget } from "@copilot-api/runtime/http/request-context-store"
+import type { ApiKeyQuotaBucket } from "@copilot-api/core/types/api-key"
 import type {
   PersistedTokenUsageEvent,
-  RequestTiming,
+  RequestTimingSnapshot,
   TokenUsageDailySummary,
   TokenUsageEventsPage,
   TokenUsagePageInput,
   TokenUsagePeriod,
+  TokenUsageQuery,
   TokenUsageSessionsPage,
   TokenUsageSummary,
   VideoUsageJob,
-} from "../types/token-usage"
+} from "@copilot-api/core/types/token-usage"
+import type { UpstreamQuotaCooldown } from "./quota-cooldowns-db"
+
+export interface CopilotChatAttachment {
+  hash: string
+  url: string
+}
 
 export interface UsageDatabaseOperations {
   writeTokenUsageEvent: (event: PersistedTokenUsageEvent) => Promise<boolean>
-  writeTokenUsageTiming: (
-    timing: Pick<
-      RequestTiming,
-      "id" | "firstTokenMs" | "durationMs" | "outcome"
-    >,
+  readCopilotChatAttachments: (
+    accountKey: string,
+    hashes: Array<string>,
+  ) => Promise<Array<CopilotChatAttachment>>
+  saveCopilotChatAttachments: (
+    accountKey: string,
+    attachments: Array<CopilotChatAttachment>,
   ) => Promise<void>
+  deleteCopilotChatAttachments: (
+    accountKey: string,
+    attachments: Array<CopilotChatAttachment>,
+  ) => Promise<void>
+  resolveOAuthSessionAccount: (
+    provider: string,
+    apiKeyId: string,
+    sessionId: string | undefined,
+    preferredAccountIds: Array<string>,
+    target: UpstreamQuotaTarget,
+    now: number,
+    persist?: boolean,
+  ) => Promise<{ accountId?: string; retryAt?: number }>
+  readUpstreamQuotaCooldowns: (
+    provider: string,
+    target: UpstreamQuotaTarget,
+    now: number,
+  ) => Promise<Array<UpstreamQuotaCooldown>>
+  writeUpstreamQuotaCooldown: (
+    provider: string,
+    credentialId: string,
+    target: UpstreamQuotaTarget,
+    retryAt: number,
+    now: number,
+  ) => Promise<void>
+  writeTokenUsageTiming: (timing: RequestTimingSnapshot) => Promise<void>
   getTokenUsageSummary: (
     period: TokenUsagePeriod,
     nowMs: number,
-    apiKeyId?: string | null,
+    query?: TokenUsageQuery,
   ) => Promise<TokenUsageSummary>
   getTokenUsageDailySummary: (
     period: TokenUsagePeriod,
     nowMs: number,
-    apiKeyId?: string | null,
+    query?: TokenUsageQuery,
   ) => Promise<TokenUsageDailySummary>
   getTokenUsageEventsPage: (
     input: TokenUsagePageInput,
@@ -87,8 +123,7 @@ export type UsageWorkerResponse<Name extends UsageOperation = UsageOperation> =
   {
     id: number
   } & (
-    | { ok: true; value: OperationResult[Name] }
-    | { ok: false; error: string }
+    { ok: true; value: OperationResult[Name] } | { ok: false; error: string }
   )
 
 interface PendingOperation {
@@ -96,7 +131,78 @@ interface PendingOperation {
   reject: (reason: Error) => void
 }
 
-export class UsageWorker {
+export interface UsageWorkerClient {
+  execute<Name extends UsageOperation>(
+    operation: Name,
+    ...args: OperationArgs[Name]
+  ): Promise<OperationResult[Name]>
+  readonly failed: boolean
+  waitForIdle(): Promise<void>
+  terminate(): Promise<void>
+}
+
+export class InlineUsageWorker implements UsageWorkerClient {
+  private queue = Promise.resolve()
+  private pendingCount = 0
+  private idle: PromiseWithResolvers<void> | undefined
+  private failure: Error | undefined
+  private readonly handlers: UsageDatabaseHandlers
+  private readonly onTerminate?: () => void
+
+  constructor(options: {
+    handlers: UsageDatabaseHandlers
+    onTerminate?: () => void
+  }) {
+    this.handlers = options.handlers
+    this.onTerminate = options.onTerminate
+  }
+
+  execute<Name extends UsageOperation>(
+    operation: Name,
+    ...args: OperationArgs[Name]
+  ): Promise<OperationResult[Name]> {
+    if (this.failure) return Promise.reject(this.failure)
+
+    this.pendingCount += 1
+    return new Promise<OperationResult[Name]>((resolve, reject) => {
+      this.queue = this.queue.then(async () => {
+        try {
+          const handler = this.handlers[operation] as (
+            ...operationArgs: OperationArgs[Name]
+          ) => Promise<OperationResult[Name]>
+          resolve(await handler(...args))
+        } catch (error) {
+          reject(error instanceof Error ? error : new Error(String(error)))
+        } finally {
+          this.pendingCount -= 1
+          if (this.pendingCount === 0) {
+            this.idle?.resolve()
+            this.idle = undefined
+          }
+        }
+      })
+    })
+  }
+
+  get failed(): boolean {
+    return this.failure !== undefined
+  }
+
+  async waitForIdle(): Promise<void> {
+    while (this.pendingCount > 0) {
+      this.idle ??= Promise.withResolvers<void>()
+      await this.idle.promise
+    }
+  }
+
+  terminate(): Promise<void> {
+    this.failure ??= new Error("SQLite inline usage worker terminated")
+    this.onTerminate?.()
+    return Promise.resolve()
+  }
+}
+
+export class UsageWorker implements UsageWorkerClient {
   private readonly worker: Worker
   private readonly pending = new Map<number, PendingOperation>()
   private idle: PromiseWithResolvers<void> | undefined
@@ -116,7 +222,9 @@ export class UsageWorker {
       else pending?.reject(new Error(response.error))
       this.unrefWhenIdle()
     })
-    this.worker.on("error", (error) => this.fail(error))
+    this.worker.on("error", (error: unknown) =>
+      this.fail(error instanceof Error ? error : new Error(String(error))),
+    )
     this.worker.on("exit", (code) =>
       this.fail(new Error(`SQLite usage worker exited with code ${code}`)),
     )

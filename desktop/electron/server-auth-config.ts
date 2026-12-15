@@ -1,28 +1,48 @@
 import { z } from 'zod'
 import {
+  CURRENCY_CODE_PATTERN,
+  getExchangeRatePerUsd,
+  normalizeExchangeRates,
+  parseConfiguredExchangeRates,
+  sanitizeConfiguredExchangeRates,
+} from '@copilot-api/core/currency'
+import {
   isApiKeyActive,
   normalizeApiKeyRecord,
   normalizeApiKeyRecords,
   normalizeApiKeys,
-} from '../../src/lib/config/api-key-config'
+} from '@copilot-api/runtime/config/api-key-config'
 
 import {
   readEditableConfigFromDisk,
   writeConfigToDisk,
   type AppConfig,
-} from '../../src/lib/config'
+} from '@copilot-api/runtime/config'
 import type {
   ApiKeyQuotaUsage,
   ServerKeysConfig,
   ServerKeysConfigUpdate,
-} from '../src/types/ipc'
+} from '../shared/types/ipc'
+
+const apiKeyRateLimitUsageSchema = z.looseObject({
+  requestsInWindow: z.number(),
+  tokensInWindow: z.number(),
+  activeRequests: z.number(),
+  remainingRequests: z.number().nullable(),
+  remainingTokens: z.number().nullable(),
+  remainingConcurrency: z.number().nullable(),
+  requestsResetAt: z.number().nullable(),
+  tokensResetAt: z.number().nullable(),
+})
 
 const apiKeyQuotaUsageSchema = z.array(
   z.looseObject({
     id: z.string(),
+    currency: z.string().regex(CURRENCY_CODE_PATTERN).optional(),
     usedAmount: z.number(),
     remainingAmount: z.number().nullable(),
     resetsAt: z.number().nullable(),
+    rateLimit: apiKeyRateLimitUsageSchema.optional(),
   }),
 )
 
@@ -37,7 +57,9 @@ export function normalizeAdminApiKey(adminApiKey: unknown): string {
   return adminApiKey.trim()
 }
 
-function serverKeysFromConfig(auth: AppConfig['auth']): ServerKeysConfig {
+function serverKeysFromConfig(config: AppConfig): ServerKeysConfig {
+  const auth = config.auth
+  const exchangeRates = sanitizeConfiguredExchangeRates(config.exchangeRates)
   return {
     apiKeys: normalizeApiKeyRecords(auth?.apiKeyConfigs)
       .filter((key) => isApiKeyActive(key))
@@ -46,13 +68,12 @@ function serverKeysFromConfig(auth: AppConfig['auth']): ServerKeysConfig {
     ...(auth?.isolateApiKeyUsage === undefined ?
       {}
     : { isolateApiKeyUsage: auth.isolateApiKeyUsage === true }),
+    ...(Object.keys(exchangeRates).length > 0 ? { exchangeRates } : {}),
   }
 }
 
 export function readServerKeysConfig(): Promise<ServerKeysConfig> {
-  return Promise.resolve(
-    serverKeysFromConfig(readEditableConfigFromDisk().auth),
-  )
+  return Promise.resolve(serverKeysFromConfig(readEditableConfigFromDisk()))
 }
 
 // Merges only the provided auth fields into the latest config on disk, so a
@@ -87,8 +108,33 @@ export function writeServerKeysConfig(
     }
   }
 
-  writeConfigToDisk({ ...editableConfig, auth })
-  return serverKeysFromConfig(auth)
+  const nextConfig: AppConfig = { ...editableConfig, auth }
+  if (keys.exchangeRates !== undefined) {
+    const parsedRates =
+      keys.exchangeRates === null ?
+        null
+      : parseConfiguredExchangeRates(keys.exchangeRates)
+    const effectiveNextRates = normalizeExchangeRates(parsedRates ?? undefined)
+    const referencedKey = normalizeApiKeyRecords(auth.apiKeyConfigs).find(
+      (entry) =>
+        entry.quota?.currency
+        && getExchangeRatePerUsd(entry.quota.currency, effectiveNextRates)
+          === undefined,
+    )
+    if (referencedKey?.quota?.currency) {
+      throw new Error(
+        `Cannot remove currency '${referencedKey.quota.currency}' while it is used by an API key spending limit`,
+      )
+    }
+    if (parsedRates === null || Object.keys(parsedRates).length === 0) {
+      delete nextConfig.exchangeRates
+    } else {
+      nextConfig.exchangeRates = parsedRates
+    }
+  }
+
+  writeConfigToDisk(nextConfig)
+  return serverKeysFromConfig(nextConfig)
 }
 
 export function readManagedApiKeys() {

@@ -7,10 +7,10 @@ import { createTestDom } from './helpers/dom'
 import ApiKeyManager from '../src/components/ApiKeyManager'
 import ConfigFieldEditor from '../src/components/ConfigFieldEditor'
 import { LanguageProvider } from '../src/contexts/LanguageContext'
-import { configFields } from '../src/lib/config-fields'
+import { configFields } from '../shared/config-fields'
 import WebClientConfigPage from '../src/pages/WebClientConfigPage'
 import type { ClientModelOption } from '../shared/client-integrations'
-import type { GatewayApiKeyConfig } from '../src/types/ipc'
+import type { GatewayApiKeyConfig } from '../shared/types/ipc'
 
 let win: Window
 let container: HTMLDivElement
@@ -129,6 +129,18 @@ describe('WebClientConfigPage UI', () => {
       await flush()
 
       // Codex loaded with auto-picked model and highest reasoning effort + active key.
+      const agentButtonLabels = Array.from(
+        container.querySelectorAll<HTMLButtonElement>('button[aria-pressed]'),
+      )
+        .slice(0, 5)
+        .map((btn) => btn.textContent)
+      expect(agentButtonLabels).toEqual([
+        'Codex',
+        'Claude Code',
+        'OpenCode',
+        'AGY CLI',
+        'DeepSeek Harness',
+      ])
       expect(container.textContent).toContain('model = "gpt-5.4"')
       expect(container.textContent).toContain('model_reasoning_effort = "max"')
       expect(container.textContent).toContain('http://192.168.1.50:4141')

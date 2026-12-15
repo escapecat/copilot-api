@@ -22,6 +22,58 @@ export function setPluginRequestModel(model: string): void {
   requestContext.getStore()?.pluginRequest?.setModel(model)
 }
 
+export function startRequestTiming(
+  onFirstToken?: (firstTokenMs: number) => void,
+) {
+  const started = performance.now()
+  let safeguardStarted: number | undefined
+  const endSafeguard = (ended: number) => {
+    if (safeguardStarted === undefined) return
+    timing.safeguardDurationMs =
+      (timing.safeguardDurationMs ?? 0) + (ended - safeguardStarted)
+    safeguardStarted = undefined
+  }
+  const timing: RequestTiming = {
+    id: randomUUID(),
+    firstTokenMs: null,
+    durationMs: null,
+    safeguardDurationMs: null,
+    outcome: null,
+    hasUsage: false,
+    startSafeguard: () => {
+      safeguardStarted = performance.now()
+      return () => endSafeguard(performance.now())
+    },
+    recordFirstToken: () => {
+      if (timing.outcome !== null || timing.firstTokenMs !== null) return
+      timing.firstTokenMs = performance.now() - started
+      onFirstToken?.(timing.firstTokenMs)
+    },
+  }
+  const finish = (outcome: NonNullable<RequestTiming["outcome"]>) => {
+    if (timing.outcome !== null) return
+    const ended = performance.now()
+    // A disconnect can finish the parent before the review promise settles.
+    endSafeguard(ended)
+    const durationMs = ended - started
+    timing.durationMs = durationMs
+    if (outcome === "completed" && timing.protocolFailed) {
+      timing.outcome = "error"
+    } else if (outcome === "cancelled" && timing.protocolCompleted) {
+      timing.outcome = timing.protocolFailed ? "error" : "completed"
+    } else {
+      timing.outcome = outcome
+    }
+    if (timing.hasUsage) enqueueTokenUsageTiming(timing)
+    return {
+      durationMs,
+      firstTokenMs: timing.firstTokenMs,
+      outcome: timing.outcome,
+    }
+  }
+  return { timing, finish }
+}
+
 export function requestEventsMiddleware(
   plugins: GatewayPlugins | undefined,
   port: number,
@@ -38,9 +90,15 @@ export function requestEventsMiddleware(
     if (!store) return await next()
     // Images retain SQLite timing without publishing plugin events.
     const requestPlugins = isImageRequest ? undefined : plugins
-    const started = performance.now()
+    const { timing, finish: finishTiming } = startRequestTiming(
+      (firstTokenMs) =>
+        requestPlugins?.publish("request.first_token", {
+          ...info,
+          firstTokenMs,
+        }),
+    )
     const info: PluginRequest = {
-      id: randomUUID(),
+      id: timing.id,
       traceId: store.traceId,
       userAgent: store.userAgent,
       sessionId: store.sessionAffinity?.trim() || null,
@@ -50,42 +108,16 @@ export function requestEventsMiddleware(
       model: null,
       actualModel: null,
     }
-    let finished = false
     const signal = c.req.raw.signal
-    const timing: RequestTiming = {
-      id: info.id,
-      firstTokenMs: null,
-      durationMs: null,
-      outcome: null,
-      hasUsage: false,
-      recordFirstToken: () => {
-        if (finished || timing.firstTokenMs !== null) return
-        timing.firstTokenMs = performance.now() - started
-        requestPlugins?.publish("request.first_token", {
-          ...info,
-          firstTokenMs: timing.firstTokenMs,
-        })
-      },
-    }
     store.requestTiming = timing
     let status = 0
     const finish = (outcome: GatewayPluginEvents["request.end"]["outcome"]) => {
-      if (finished) return
-      if (outcome === "completed" && timing.protocolFailed) {
-        outcome = "error"
-      } else if (outcome === "cancelled" && timing.protocolCompleted) {
-        outcome = timing.protocolFailed ? "error" : "completed"
-      }
-      finished = true
-      timing.durationMs = performance.now() - started
-      timing.outcome = outcome
-      if (timing.hasUsage) enqueueTokenUsageTiming(timing)
+      const finished = finishTiming(outcome)
+      if (!finished) return
       requestPlugins?.publish("request.end", {
         ...info,
-        durationMs: timing.durationMs,
-        firstTokenMs: timing.firstTokenMs,
+        ...finished,
         status,
-        outcome,
       })
       signal.removeEventListener("abort", abort)
     }
@@ -95,7 +127,7 @@ export function requestEventsMiddleware(
         id: info.id,
         setModel: (model) => {
           if (
-            finished
+            timing.outcome !== null
             || typeof model !== "string"
             || !model
             || info.model === model
@@ -106,7 +138,7 @@ export function requestEventsMiddleware(
         },
         setActualModel: (model) => {
           if (
-            finished
+            timing.outcome !== null
             || typeof model !== "string"
             || !model
             || info.actualModel === model
@@ -118,7 +150,8 @@ export function requestEventsMiddleware(
         setSessionId: (sessionId) => {
           if (!sessionId || info.sessionId === sessionId) return
           info.sessionId = sessionId
-          if (!finished) requestPlugins.publish("request.session", info)
+          if (timing.outcome === null)
+            requestPlugins.publish("request.session", info)
         },
         recordFirstToken: timing.recordFirstToken,
         recordUsage: (event) =>

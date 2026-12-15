@@ -9,7 +9,7 @@ import type {
   TokenUsageEventRecord,
   TokenUsageModelSummary,
   TokenUsageSessionSummary,
-} from '../../types/ipc'
+} from '../../../shared/types/ipc'
 import { TokenUsageValueLines } from '../TokenUsageMetric'
 
 import {
@@ -17,6 +17,7 @@ import {
   formatCellText,
   formatEventTime,
   formatTokenCount,
+  type DashboardTranslateFn,
 } from './dashboard-format'
 
 export function TokenUsageModelRow({
@@ -111,9 +112,23 @@ export function TokenUsageSessionRow({
 
 export function TokenUsageEventRow({
   event,
+  t,
 }: {
   event: TokenUsageEventRecord
+  t: DashboardTranslateFn
 }) {
+  const total = event.duration_ms
+  const review = event.safeguard_duration_ms ?? 0
+  const hasReview = total !== null && review > 0 && review <= total
+  const main = formatLatency(hasReview ? total - review : total)
+  const breakdown =
+    hasReview ?
+      t('dashboard.tokenUsageDurationBreakdown', {
+        main,
+        review: formatLatency(review),
+        total: formatLatency(total),
+      })
+    : undefined
   return (
     <tr className="border-b border-line-soft last:border-b-0">
       <td
@@ -124,18 +139,25 @@ export function TokenUsageEventRow({
       </td>
       <td
         className="max-w-[140px] truncate px-2.5 py-1.5 text-ink"
-        title={formatCellText(event.user_id)}
+        title={[formatCellText(event.user_id), event.upstream_credential]
+          .filter(Boolean)
+          .join('\n')}
       >
         {formatCellText(event.user_id)}
+        {event.upstream_credential && (
+          <div className="truncate text-[11px] text-ink-faint">
+            {event.upstream_credential}
+          </div>
+        )}
       </td>
       <td
-        className="max-w-[180px] truncate px-2.5 py-1.5 text-ink"
+        className="max-w-[140px] truncate px-2.5 py-1.5 text-ink"
         title={event.model}
       >
         {event.model}
       </td>
       <td
-        className="max-w-[240px] truncate px-2.5 py-1.5 font-mono text-ink-soft"
+        className="max-w-[210px] truncate px-2.5 py-1.5 font-mono text-ink-soft"
         title={formatCellText(event.session_id)}
       >
         {formatCellText(event.session_id)}
@@ -158,8 +180,17 @@ export function TokenUsageEventRow({
       <td className="px-2.5 py-1.5 text-right text-ink-soft">
         {formatTokenCount(event.cache_creation_input_tokens)}
       </td>
-      <td className="whitespace-nowrap px-2.5 py-1.5 text-right text-ink-soft">
-        {formatLatency(event.duration_ms)}
+      <td
+        className="whitespace-nowrap px-2.5 py-1.5 text-right text-ink-soft"
+        title={breakdown}
+        aria-label={breakdown}
+      >
+        {main}
+        {hasReview && (
+          <div className="text-[11px] text-ink-faint">
+            🛡 +{formatLatency(review)}
+          </div>
+        )}
       </td>
       <td className="px-2.5 py-1.5 text-right font-semibold text-ink">
         {formatTokenCount(event.total_tokens)}

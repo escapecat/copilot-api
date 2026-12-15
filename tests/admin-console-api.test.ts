@@ -4,16 +4,22 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 
+import { withCredentialFileLock } from "@copilot-api/runtime/auth/credential-store"
+import { readProviderOAuthRevision } from "@copilot-api/runtime/auth/provider-oauth-revision"
 import {
   buildProviderModelOptions,
   loadProviderModelOptions,
-} from "~/lib/catalog/provider-model-options"
-import { invalidateConfigCache, reloadConfig } from "~/lib/config"
-import * as copilotRuntime from "~/lib/providers/copilot-runtime"
+} from "@copilot-api/runtime/catalog/provider-model-options"
+import {
+  invalidateConfigCache,
+  reloadConfig,
+} from "@copilot-api/runtime/config"
+import * as copilotRuntime from "~/services/copilot/runtime"
+import type { ProviderManagementConfig } from "@copilot-api/core/types/provider-management"
 import {
   ConfigEditorError,
   unwrapConfigEditorReply,
-} from "~/lib/config/config-editor-errors"
+} from "@copilot-api/core/config-editor-errors"
 import {
   getConfigChanges,
   getConfigValue,
@@ -22,7 +28,7 @@ import {
   serializeConfig,
   setConfigValue,
   validateConfigContent,
-} from "~/lib/config/config-editor"
+} from "@copilot-api/core/config-editor"
 import {
   appendGatewayLog,
   attachConsolaLogBuffer,
@@ -31,8 +37,8 @@ import {
   MAX_GATEWAY_LOG_ENTRIES,
   resetGatewayLogsForTest,
 } from "~/lib/logs/server-log-buffer"
-import { state } from "~/lib/state"
-import { PATHS } from "~/lib/storage/paths"
+import { state } from "@copilot-api/runtime/state"
+import { PATHS } from "@copilot-api/runtime/storage/paths"
 import { closeUsageStore } from "~/lib/token-usage/store"
 import { createServer } from "~/server"
 
@@ -238,6 +244,7 @@ describe("admin console APIs", () => {
         isolateApiKeyUsage: true,
         apiKeys: ["sk-team-a", "sk-team-b"],
         adminApiKey: "admin-secret-2",
+        exchangeRates: { CNY: 7.2, GBP: 0.79 },
       }),
     })
     expect(updateServerKeys.status).toBe(200)
@@ -245,12 +252,70 @@ describe("admin console APIs", () => {
       apiKeys: ["sk-team-a", "sk-team-b"],
       adminApiKey: "admin-secret-2",
       isolateApiKeyUsage: true,
+      exchangeRates: { CNY: 7.2, GBP: 0.79 },
     })
 
     const nextHeaders = {
       "x-api-key": "admin-secret-2",
       "content-type": "application/json",
     }
+
+    const badRateRes = await app.request("/admin/api-keys/server-keys", {
+      method: "PUT",
+      headers: nextHeaders,
+      body: JSON.stringify({ exchangeRates: { CNY: 0 } }),
+    })
+    expect(badRateRes.status).toBe(400)
+
+    const unconfiguredKeyRes = await app.request("/admin/api-keys", {
+      method: "PUT",
+      headers: nextHeaders,
+      body: JSON.stringify({
+        id: "team-chf",
+        key: "sk-team-chf",
+        quota: { period: "month", amount: 50, currency: "CHF" },
+      }),
+    })
+    expect(unconfiguredKeyRes.status).toBe(400)
+
+    const configuredKeyRes = await app.request("/admin/api-keys", {
+      method: "PUT",
+      headers: nextHeaders,
+      body: JSON.stringify({
+        id: "team-gbp",
+        key: "sk-team-gbp",
+        quota: { period: "month", amount: 50, currency: "GBP" },
+      }),
+    })
+    expect(configuredKeyRes.status).toBe(200)
+
+    // Removing a currency still referenced by a key's spending limit returns 400.
+    const removeInUseRateRes = await app.request(
+      "/admin/api-keys/server-keys",
+      {
+        method: "PUT",
+        headers: nextHeaders,
+        body: JSON.stringify({ exchangeRates: null }),
+      },
+    )
+    expect(removeInUseRateRes.status).toBe(400)
+
+    await app.request("/admin/api-keys/team-gbp", {
+      method: "DELETE",
+      headers: nextHeaders,
+    })
+
+    const clearRateRes = await app.request("/admin/api-keys/server-keys", {
+      method: "PUT",
+      headers: nextHeaders,
+      body: JSON.stringify({ exchangeRates: null }),
+    })
+    expect(clearRateRes.status).toBe(200)
+    expect(await clearRateRes.json()).toEqual({
+      apiKeys: ["sk-team-a", "sk-team-b"],
+      adminApiKey: "admin-secret-2",
+      isolateApiKeyUsage: true,
+    })
 
     const deleteRes = await app.request("/admin/api-keys/team-a", {
       method: "DELETE",
@@ -307,23 +372,26 @@ describe("admin console APIs", () => {
     // Without GitHub token, github-copilot is omitted.
     const getWithoutCopilot = await app.request("/admin/providers", { headers })
     expect(getWithoutCopilot.status).toBe(200)
-    const listWithoutCopilot = (await getWithoutCopilot.json()) as {
-      providers: Array<{ name: string; enabled: boolean }>
-    }
+    const listWithoutCopilot =
+      (await getWithoutCopilot.json()) as ProviderManagementConfig
     expect(listWithoutCopilot.providers.map((p) => p.name)).toEqual([
       "dashscope",
     ])
+    expect(listWithoutCopilot.providers[0]?.apiKeyStrategy).toBe("failover")
 
     // With GitHub token, github-copilot is included.
     state.githubToken = "gho_test"
     const getWithCopilot = await app.request("/admin/providers", { headers })
     expect(getWithCopilot.status).toBe(200)
-    const listWithCopilot = (await getWithCopilot.json()) as {
-      providers: Array<{ name: string }>
-    }
+    const listWithCopilot =
+      (await getWithCopilot.json()) as ProviderManagementConfig
     expect(listWithCopilot.providers.map((p) => p.name)).toContain(
       "github-copilot",
     )
+    expect(
+      listWithCopilot.providers.find((p) => p.name === "github-copilot")
+        ?.accountStrategy,
+    ).toBe("default")
 
     const invalidJson = await app.request("/admin/providers", {
       method: "PUT",
@@ -344,21 +412,28 @@ describe("admin console APIs", () => {
       headers,
       body: JSON.stringify({
         providers: {
-          dashscope: { enabled: false, agentsModels: ["qwen-plus"] },
+          "github-copilot": {
+            enabled: false,
+            accountStrategy: "session-balanced",
+          },
+          dashscope: {
+            enabled: false,
+            agentsModels: ["qwen-plus"],
+            apiKeyStrategy: "session-balanced",
+          },
         },
       }),
     })
     expect(updateRes.status).toBe(200)
-    const updated = (await updateRes.json()) as {
-      providers: Array<{
-        name: string
-        enabled: boolean
-        agentsModels?: Array<string>
-      }>
-    }
+    const updated = (await updateRes.json()) as ProviderManagementConfig
+    const copilot = updated.providers.find((p) => p.name === "github-copilot")
+    expect(copilot?.enabled).toBe(false)
+    expect(copilot?.accountStrategy).toBe("session-balanced")
     const dash = updated.providers.find((p) => p.name === "dashscope")
     expect(dash?.enabled).toBe(false)
     expect(dash?.agentsModels).toEqual(["qwen-plus"])
+    expect(dash?.apiKeyStrategy).toBe("session-balanced")
+    expect(JSON.stringify(updated)).not.toContain("sk-dash")
 
     const optionsRes = await app.request("/admin/providers/model-options", {
       headers,
@@ -380,6 +455,260 @@ describe("admin console APIs", () => {
     })
     expect(directOptions.dashscope).toContain("qwen-max")
     expect(await loadProviderModelOptions()).toHaveProperty("dashscope")
+  })
+
+  test("deletes disabled providers via DELETE /admin/providers/:name and enforces guards", async () => {
+    writeConfig({
+      auth: { adminApiKey: "admin-secret" },
+      providers: {
+        "github-copilot": { enabled: false },
+        dashscope: {
+          type: "openai-compatible",
+          enabled: true,
+          baseUrl: "https://dashscope.aliyuncs.com/compatible-mode",
+          apiKey: "sk-dash",
+        },
+        deepseek: {
+          type: "anthropic",
+          enabled: false,
+          baseUrl: "https://api.deepseek.com/anthropic",
+          apiKey: "sk-ds",
+        },
+      },
+    })
+    const app = createServer()
+    const headers = { "x-api-key": "admin-secret" }
+
+    // Externally managed CLI token marks github-copilot as non-removable.
+    state.githubToken = "gho_cli"
+    state.githubTokenSource = "cli"
+    const getWithCli = await app.request("/admin/providers", { headers })
+    expect(getWithCli.status).toBe(200)
+    const cliList = (await getWithCli.json()) as ProviderManagementConfig
+    expect(
+      cliList.providers.find((p) => p.name === "github-copilot")?.removable,
+    ).toBe(false)
+
+    const deleteCliCopilot = await app.request(
+      "/admin/providers/github-copilot",
+      { method: "DELETE", headers },
+    )
+    expect(deleteCliCopilot.status).toBe(400)
+
+    // File-backed github-copilot can be deleted while disabled if other providers remain.
+    state.githubToken = "gho_file"
+    state.githubTokenSource = "file"
+    fs.writeFileSync(PATHS.GITHUB_TOKEN_PATH, "gho_file")
+
+    // Enabled provider cannot be deleted.
+    const deleteEnabled = await app.request("/admin/providers/dashscope", {
+      method: "DELETE",
+      headers,
+    })
+    expect(deleteEnabled.status).toBe(400)
+
+    // Disabled deepseek can be deleted.
+    const deleteDeepseek = await app.request("/admin/providers/deepseek", {
+      method: "DELETE",
+      headers,
+    })
+    expect(deleteDeepseek.status).toBe(200)
+    const afterDeepseek =
+      (await deleteDeepseek.json()) as ProviderManagementConfig
+    expect(afterDeepseek.providers.map((p) => p.name)).toEqual([
+      "github-copilot",
+      "dashscope",
+    ])
+
+    // Disabled file-backed github-copilot can be deleted while dashscope remains.
+    const deleteCopilot = await app.request("/admin/providers/github-copilot", {
+      method: "DELETE",
+      headers,
+    })
+    expect(deleteCopilot.status).toBe(200)
+    const afterCopilot =
+      (await deleteCopilot.json()) as ProviderManagementConfig
+    expect(afterCopilot.providers.map((p) => p.name)).toEqual(["dashscope"])
+    expect(state.githubToken).toBeUndefined()
+
+    // Last remaining provider cannot be deleted even after disabling it.
+    writeConfig({
+      auth: { adminApiKey: "admin-secret" },
+      providers: {
+        dashscope: {
+          type: "openai-compatible",
+          enabled: false,
+          baseUrl: "https://dashscope.aliyuncs.com/compatible-mode",
+          apiKey: "sk-dash",
+        },
+      },
+    })
+    const deleteLast = await app.request("/admin/providers/dashscope", {
+      method: "DELETE",
+      headers,
+    })
+    expect(deleteLast.status).toBe(400)
+  })
+
+  test("rejects stale provider saves and deletes before cleaning credentials", async () => {
+    writeConfig({
+      auth: { adminApiKey: "admin-secret" },
+      providers: {
+        "github-copilot": { enabled: false },
+        codex: { enabled: false, authType: "oauth2" },
+        deepseek: {
+          type: "anthropic",
+          baseUrl: "https://api.deepseek.com/anthropic",
+          apiKey: "sk-ds",
+        },
+      },
+    })
+    const app = createServer()
+    const headers = {
+      "x-api-key": "admin-secret",
+      "content-type": "application/json",
+    }
+    const { revision } = (await (
+      await app.request("/admin/providers", { headers })
+    ).json()) as ProviderManagementConfig
+    expect(revision).toMatch(/^[a-f0-9]{64}$/)
+    const update = (agentsModels: Array<string>) =>
+      app.request("/admin/providers", {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({
+          revision,
+          providers: { deepseek: { agentsModels } },
+        }),
+      })
+
+    expect((await update(["model-a"])).status).toBe(200)
+    expect((await update(["model-b"])).status).toBe(409)
+    expect(
+      (
+        await app.request(`/admin/providers/codex?revision=${revision}`, {
+          method: "DELETE",
+          headers,
+        })
+      ).status,
+    ).toBe(409)
+    expect(
+      (
+        await app.request("/admin/providers/codex?revision=invalid", {
+          method: "DELETE",
+          headers,
+        })
+      ).status,
+    ).toBe(400)
+    expect(readProviderOAuthRevision("codex")).toBeNull()
+
+    const current = (await (
+      await app.request("/admin/providers", { headers })
+    ).json()) as ProviderManagementConfig
+    expect(current.revision).not.toBe(revision)
+    expect(
+      current.providers.find(({ name }) => name === "deepseek")?.agentsModels,
+    ).toEqual(["model-a"])
+    expect(current.providers.some(({ name }) => name === "codex")).toBe(true)
+    expect(
+      (
+        await app.request(
+          `/admin/providers/codex?revision=${current.revision}`,
+          {
+            method: "DELETE",
+            headers,
+          },
+        )
+      ).status,
+    ).toBe(200)
+  })
+
+  test("serializes provider saves with deletion while credentials are being cleared", async () => {
+    writeConfig({
+      auth: { adminApiKey: "admin-secret" },
+      providers: {
+        "github-copilot": { enabled: false },
+        codex: { enabled: false, authType: "oauth2" },
+        deepseek: {
+          type: "anthropic",
+          baseUrl: "https://api.deepseek.com/anthropic",
+          apiKey: "sk-ds",
+        },
+      },
+    })
+    const app = createServer()
+    const headers = {
+      "x-api-key": "admin-secret",
+      "content-type": "application/json",
+    }
+    const locked = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const heldLock = withCredentialFileLock(
+      `${PATHS.CODEX_CREDENTIAL_PATH}.accounts`,
+      async () => {
+        locked.resolve()
+        await release.promise
+      },
+    )
+    await locked.promise
+
+    const removal = app.request("/admin/providers/codex", {
+      method: "DELETE",
+      headers,
+    })
+    let update: Promise<Response> | undefined
+    let keysUpdate: Promise<Response> | undefined
+    try {
+      for (
+        let attempt = 0;
+        attempt < 100 && !readProviderOAuthRevision("codex");
+        attempt++
+      ) {
+        await Bun.sleep(10)
+      }
+      expect(readProviderOAuthRevision("codex")).toBeTruthy()
+      const updateRequest = Promise.resolve(
+        app.request("/admin/providers", {
+          method: "PUT",
+          headers,
+          body: JSON.stringify({
+            providers: { deepseek: { agentsModels: ["model-b"] } },
+          }),
+        }),
+      )
+      update = updateRequest
+      const keysRequest = Promise.resolve(
+        app.request("/admin/api-keys/server-keys", {
+          method: "PUT",
+          headers,
+          body: JSON.stringify({ isolateApiKeyUsage: true }),
+        }),
+      )
+      keysUpdate = keysRequest
+      expect(
+        await Promise.race([
+          updateRequest.then(() => "saved"),
+          keysRequest.then(() => "saved"),
+          Bun.sleep(40).then(() => "waiting"),
+        ]),
+      ).toBe("waiting")
+    } finally {
+      release.resolve()
+      await Promise.all([heldLock, removal, update, keysUpdate])
+    }
+
+    expect((await removal).status).toBe(200)
+    expect((await update)?.status).toBe(200)
+    expect((await keysUpdate)?.status).toBe(200)
+    const keys = await app.request("/admin/api-keys/server-keys", { headers })
+    expect(await keys.json()).toMatchObject({ isolateApiKeyUsage: true })
+    const current = (await (
+      await app.request("/admin/providers", { headers })
+    ).json()) as ProviderManagementConfig
+    expect(current.providers.some(({ name }) => name === "codex")).toBe(false)
+    expect(
+      current.providers.find(({ name }) => name === "deepseek")?.agentsModels,
+    ).toEqual(["model-b"])
   })
 
   test("re-enabling disabled github-copilot via PUT /admin/providers restarts Copilot runtime", async () => {

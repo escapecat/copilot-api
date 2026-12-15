@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
 
 import type { ResponsesPayload } from "~/lib/types/responses"
 
-import { state } from "~/lib/state"
+import { state } from "@copilot-api/runtime/state"
 import { responsesRoutes } from "~/routes/responses/route"
 import { COPILOT_CHAT_COMPLETIONS_MAX_REQUEST_BYTES } from "~/services/copilot/chat-completions-budget"
 import { OMITTED_HISTORY_IMAGE_TEXT } from "~/services/copilot/responses-image-budget"

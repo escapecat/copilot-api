@@ -21,13 +21,13 @@ import {
   isRunning,
 } from '../server-manager'
 import { readSettings } from '../settings-store'
-import { isApiKeyActive } from '../../../src/lib/config/api-key-config'
-import { buildServerBaseUrl } from '../../src/lib/server-url'
+import { isApiKeyActive } from '@copilot-api/runtime/config/api-key-config'
+import { buildServerBaseUrl } from '../../shared/server-url'
 import type {
   ImageCreationInput,
   SaveMediaInput,
   VideoCreationInput,
-} from '../../src/types/media'
+} from '../../shared/types/media'
 
 import { getServerRequestHeaders, type IpcHandlerContext } from './shared'
 
@@ -47,6 +47,10 @@ export function registerClientsAndMediaIpcHandlers({
       getGateway: async () => {
         const settings = await readSettings()
         const keys = readManagedApiKeys().filter((key) => isApiKeyActive(key))
+        const apiKeyNames = keys.flatMap(({ key, name }) => {
+          const trimmed = name?.trim()
+          return trimmed ? [{ key, name: trimmed }] : []
+        })
         const restrictedKeys = keys
           .filter((key) => key.allowedModels !== undefined)
           .map(({ id, key }) => ({ id, key }))
@@ -56,6 +60,7 @@ export function registerClientsAndMediaIpcHandlers({
             isRunning() ? getPort() : settings.lastPort,
           ),
           apiKeys: keys.map((key) => key.key),
+          ...(apiKeyNames.length ? { apiKeyNames } : {}),
           ...(restrictedKeys.length ? { restrictedKeys } : {}),
         }
       },

@@ -1,7 +1,7 @@
 import { describe, expect, spyOn, test } from "bun:test"
 import fsPromises from "node:fs/promises"
 
-import * as config from "~/lib/config"
+import * as config from "@copilot-api/runtime/config"
 
 import {
   DEFAULT_SERVER_HOST,
@@ -11,7 +11,7 @@ import {
   resolveClientHostname,
   resolveClientHostnameOrDefault,
   resolveServerBinding,
-} from "~/lib/http/server-host"
+} from "@copilot-api/runtime/http/server-host"
 import { createServer } from "~/server"
 import * as subscriptions from "~/services/subscription-usage"
 
@@ -156,7 +156,20 @@ describe("network-exposed server policy", () => {
 
     expect(response.headers.get("access-control-allow-origin")).toBe("*")
     expect(response.headers.get("access-control-expose-headers")).toBe(
-      "X-API-Key-Usage-Isolated,X-Gateway-Instance-Id",
+      [
+        "X-API-Key-Usage-Isolated",
+        "X-Gateway-Instance-Id",
+        "X-Upstream-Provider",
+        "X-Upstream-Model",
+        "Retry-After",
+        "X-RateLimit-Source",
+        "X-RateLimit-Limit-Requests",
+        "X-RateLimit-Remaining-Requests",
+        "X-RateLimit-Reset-Requests",
+        "X-RateLimit-Limit-Tokens",
+        "X-RateLimit-Remaining-Tokens",
+        "X-RateLimit-Reset-Tokens",
+      ].join(","),
     )
   })
 })

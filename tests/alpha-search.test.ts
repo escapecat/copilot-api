@@ -9,7 +9,7 @@ import {
 } from "bun:test"
 import { Hono } from "hono"
 
-import type { ResolvedProviderConfig } from "~/lib/config"
+import type { ResolvedProviderConfig } from "@copilot-api/runtime/config"
 import type { ResponsesPayload, ResponsesResult } from "~/lib/types/responses"
 import { supportsNativeDeepSeekAlphaSearch } from "~/services/providers/provider-proxy"
 import { traceIdMiddleware } from "~/lib/http/trace"
@@ -23,20 +23,16 @@ let googleProviderConfig: ResolvedProviderConfig | null = null
 let alphaSearchCodexPriorityEnabled = true
 let modelMappings: Record<string, string> = {}
 
-const { state } = await import("~/lib/state")
+const { state } = await import("@copilot-api/runtime/state")
 const { HTTPError } = await import("~/lib/http/error")
-const { closeUsageStore, getTokenUsageEventsPage } = await import(
-  "~/lib/token-usage"
-)
-const { forwardCodexAlphaSearch, resolveCodexAlphaSearchUrl } = await import(
-  "~/services/codex/alpha-search"
-)
-const { forwardCodexModels, getModels, resolveCodexModelsUrl } = await import(
-  "~/services/codex/get-models"
-)
-const { alphaSearchRouteDependencies, alphaSearchRoutes } = await import(
-  "~/routes/alpha-search/route"
-)
+const { closeUsageStore, getTokenUsageEventsPage } =
+  await import("~/lib/token-usage")
+const { forwardCodexAlphaSearch, resolveCodexAlphaSearchUrl } =
+  await import("~/services/codex/alpha-search")
+const { forwardCodexModels, getModels, resolveCodexModelsUrl } =
+  await import("~/services/codex/get-models")
+const { alphaSearchRouteDependencies, alphaSearchRoutes } =
+  await import("~/routes/alpha-search/route")
 const { alphaSearchResponsesDependencies, resetAlphaSearchState } =
   await import("~/routes/alpha-search/alpha-search-responses")
 const { providerAlphaSearchRouteDependencies, providerAlphaSearchRoutes } =
@@ -533,9 +529,8 @@ describe("Codex alpha search forwarding", () => {
 
   test("preserves non-JSON upstream responses when debug logging is enabled", async () => {
     state.verbose = true
-    const nonJsonFetchMock = mock(
-      (): Promise<Response> =>
-        Promise.resolve(new Response("upstream failed", { status: 502 })),
+    const nonJsonFetchMock = mock((): Promise<Response> =>
+      Promise.resolve(new Response("upstream failed", { status: 502 })),
     )
     ;(globalThis as unknown as { fetch: typeof fetch }).fetch =
       nonJsonFetchMock as unknown as typeof fetch

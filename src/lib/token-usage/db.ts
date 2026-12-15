@@ -5,13 +5,20 @@ import {
   persistApiKeyQuotaLedger,
 } from "~/lib/auth/api-key-quota-store"
 import { SqliteDbStore, type SqliteDatabase } from "~/lib/storage/sqlite"
+import type { TokenUsageFilter } from "@copilot-api/core/types/token-usage"
 import { initializeVideoUsageJobs } from "~/lib/video-settlement/db"
+
+let inlineUsageDbPath: string | null = null
+
+export function setInlineUsageDbPath(dbPath: string | null): void {
+  inlineUsageDbPath = dbPath
+}
 
 const tokenUsageDbStore = new SqliteDbStore({
   getPath: () => {
-    if (typeof workerData !== "string")
-      throw new Error("SQLite usage database requires a worker")
-    return workerData
+    if (typeof workerData === "string") return workerData
+    if (inlineUsageDbPath !== null) return inlineUsageDbPath
+    throw new Error("SQLite usage database requires a worker")
   },
   initialize: initializeTokenUsageDb,
 })
@@ -20,16 +27,65 @@ export function getUsageDb(): Promise<SqliteDatabase> {
   return tokenUsageDbStore.getDb()
 }
 
-export function apiKeyUsageTable(apiKeyId?: string | null): string {
-  if (apiKeyId === undefined) return "token_usage_events"
-  const filter =
-    apiKeyId === null ? "IS NULL" : "= '" + apiKeyId.replaceAll("'", "''") + "'"
-  return "(SELECT * FROM token_usage_events WHERE api_key_id " + filter + ")"
+export const tokenUsageProviderColumn =
+  "CASE WHEN source = 'copilot' THEN 'github-copilot' ELSE provider_name END"
+
+function sqlText(value: string): string {
+  return `'${value.replaceAll("'", "''")}'`
+}
+
+export function tokenUsageTable(filter: TokenUsageFilter = {}): string {
+  const { apiKeyId, upstreamCredential } = filter
+  const where: Array<string> = []
+  if (apiKeyId !== undefined) {
+    where.push(
+      apiKeyId === null ? "api_key_id IS NULL" : (
+        `api_key_id = ${sqlText(apiKeyId)}`
+      ),
+    )
+  }
+  if (upstreamCredential) {
+    where.push(
+      `(${tokenUsageProviderColumn}) = ${sqlText(upstreamCredential.provider)}`,
+      `upstream_credential = ${sqlText(upstreamCredential.credential)}`,
+    )
+  }
+  return where.length ?
+      `(SELECT * FROM token_usage_events WHERE ${where.join(" AND ")})`
+    : "token_usage_events"
 }
 
 export function initializeTokenUsageDb(db: SqliteDatabase): void {
   db.exec("PRAGMA busy_timeout = 5000")
   db.exec("PRAGMA journal_mode = WAL")
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS oauth_session_accounts (
+      provider TEXT NOT NULL,
+      api_key_id TEXT NOT NULL,
+      session_id TEXT NOT NULL,
+      account_id TEXT NOT NULL,
+      PRIMARY KEY (provider, api_key_id, session_id)
+    )
+  `)
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS copilot_chat_attachments (
+      account_key TEXT NOT NULL,
+      image_sha256 TEXT NOT NULL,
+      attachment_url TEXT NOT NULL,
+      updated_at_ms INTEGER NOT NULL,
+      PRIMARY KEY (account_key, image_sha256)
+    )
+  `)
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS upstream_quota_cooldowns (
+      provider TEXT NOT NULL,
+      credential_id TEXT NOT NULL,
+      model TEXT NOT NULL,
+      service_tier TEXT NOT NULL,
+      retry_at_ms INTEGER NOT NULL,
+      PRIMARY KEY (provider, credential_id, model, service_tier)
+    )
+  `)
   db.exec(`
     CREATE TABLE IF NOT EXISTS token_usage_events (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -70,8 +126,11 @@ export function initializeTokenUsageDb(db: SqliteDatabase): void {
   ensureColumn(db, "cost_source", "TEXT")
   ensureColumn(db, "request_id", "TEXT")
   ensureColumn(db, "upstream_request_id", "TEXT")
+  ensureColumn(db, "upstream_credential", "TEXT")
+  ensureColumn(db, "root_session_id", "TEXT")
   ensureColumn(db, "first_token_ms", "REAL")
   ensureColumn(db, "duration_ms", "REAL")
+  ensureColumn(db, "safeguard_duration_ms", "REAL")
   ensureColumn(db, "request_outcome", "TEXT")
   db.exec(`
     CREATE UNIQUE INDEX IF NOT EXISTS idx_token_usage_events_upstream_request

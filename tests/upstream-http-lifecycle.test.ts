@@ -3,7 +3,7 @@ import { afterEach, expect, mock, test } from "bun:test"
 import {
   defaultUpstreamTransportConfig,
   normalizeUpstreamTransportConfig,
-} from "~/lib/config"
+} from "@copilot-api/runtime/config"
 import {
   UpstreamHeadersTimeoutError,
   UpstreamStreamInactivityTimeoutError,
@@ -26,12 +26,17 @@ test("upstream transport configuration validates positive integer limits", () =>
       websocketMaxBufferedMessages: Number.NaN,
       websocketOpenTimeoutMs: 45,
       websocketPoolIdleTimeoutMs: 0.5,
+      zstdMaxOutputBytes: 0,
     }),
   ).toEqual({
     ...defaultUpstreamTransportConfig,
     headersTimeoutMs: 12,
     websocketOpenTimeoutMs: 45,
   })
+  expect(
+    normalizeUpstreamTransportConfig({ zstdMaxOutputBytes: 1024 })
+      .zstdMaxOutputBytes,
+  ).toBe(1024)
 })
 
 test("the websocket pool defaults to 270 seconds and honors an explicit timeout", () => {

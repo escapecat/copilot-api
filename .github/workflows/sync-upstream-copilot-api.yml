@@ -118,12 +118,15 @@ jobs:
             pkg.files = [...new Set([...pkg.files, 'npm-shrinkwrap.json'])];
             pkg.bundledDependencies = Object.keys(pkg.dependencies || {});
             fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
+            const desktopPkg = JSON.parse(fs.readFileSync('desktop/package.json', 'utf8'));
+            desktopPkg.version = process.argv[1];
+            fs.writeFileSync('desktop/package.json', JSON.stringify(desktopPkg, null, 2) + '\n');
           " "$target_version"
 
           sed -i "s/Upstream baseline [0-9]\+\.[0-9]\+\.[0-9]\+/Upstream baseline ${upstream_ver}/g" .github/workflows/gc2cc-release.yml
           sed -i "s/v[0-9]\+\.[0-9]\+\.[0-9]\+/${upstream_tag}/g" docs/gc2cc-image-budget.md
 
-          if ! (test -f src/services/copilot/responses-image-budget.ts && bun install --frozen-lockfile && (cd desktop && bun install --frozen-lockfile) && bun run lint:all && bun run typecheck && (cd desktop && bun run typecheck) && bun test --isolate tests desktop/tests plugin > "$RUNNER_TEMP/sync-validation.log" 2>&1 && bun run build); then
+          if ! (test -f src/services/copilot/responses-image-budget.ts && bun install --frozen-lockfile && bun run lint:all && bun run typecheck:all && bun run test:full > "$RUNNER_TEMP/sync-validation.log" 2>&1 && bun run build); then
             open_conflict_issue "Automated lint/typecheck/tests/build failed after merging ${upstream_tag}."
             exit 1
           fi

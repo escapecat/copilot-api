@@ -1,13 +1,16 @@
-import type { CodexReasoningEffort, ProviderConfig } from "~/lib/config"
-import { getModelsDevModel } from "~/lib/catalog/models-dev-cache"
+import type {
+  CodexReasoningEffort,
+  ProviderConfig,
+} from "@copilot-api/runtime/config"
+import { getModelsDevModel } from "@copilot-api/runtime/catalog/models-dev-cache"
 import {
   getProviderModelConfig,
   resolveProviderModelsDevId,
-} from "~/lib/catalog/provider-model-catalog"
+} from "@copilot-api/runtime/catalog/provider-model-catalog"
 import {
   firstPositiveInteger,
+  getModelSourceId,
   getRecordField,
-  getStringField,
   getStringList,
 } from "~/routes/models/model-discovery"
 
@@ -39,7 +42,7 @@ export function getModelMetadata(
   model: Record<string, unknown>,
   config: ProviderConfig | null,
 ) {
-  const clientId = getStringField(model, "id") ?? modelId
+  const clientId = getModelSourceId(model) ?? modelId
   const modelConfig = config?.models?.[modelId] ?? config?.models?.[clientId]
   const catalogProvider = resolveProviderModelsDevId(provider, config)
   const catalog =

@@ -10,7 +10,7 @@ import type {
   ModelMappingsConfig,
   ServerAuthInfo,
   ThemePreference,
-} from '../../src/types/ipc'
+} from '../../shared/types/ipc'
 
 interface ConfigApiErrorResponse {
   error?: {
@@ -49,6 +49,9 @@ export interface IpcHandlerContext {
   setActiveAdminApiKey: ReturnType<
     typeof createConfigRefresher
   >['setActiveAdminApiKey']
+  switchCopilotAccount: ReturnType<
+    typeof createConfigRefresher
+  >['switchCopilotAccount']
   saveCredentialsAndRefresh: (save: () => Promise<void>) => Promise<void>
   appConfigEditor: ReturnType<typeof createAppConfigEditor>
 }
@@ -120,7 +123,7 @@ export async function fetchModelMappingsConfig(): Promise<ModelMappingsConfig> {
 }
 
 export async function saveModelMappingsViaApi(
-  modelMappings: Record<string, string>,
+  modelMappings: Record<string, string | string[]>,
 ): Promise<void> {
   const headers = await getServerRequestHeaders('admin')
   const response = await fetch(getConfigApiBaseUrl(), {

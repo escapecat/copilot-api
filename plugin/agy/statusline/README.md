@@ -4,7 +4,7 @@
 
 A standalone statusline plugin for Antigravity CLI (`agy`) in the [copilot-api](https://github.com/caozhiyuan/copilot-api) repository. It uses the CLI's status payload and local conversation logs.
 
-Works on **Windows, macOS, and Linux** with Node.js 20+ (no npm dependencies).
+Works on **Windows, macOS, and Linux**. **Bun** is recommended for faster statusline refreshes; Node.js 20+ is also supported (no npm dependencies).
 
 ## Install from GitHub (recommended)
 
@@ -17,19 +17,19 @@ agy plugin list
 
 ### Show the statusline on the first launch
 
-After installing the plugin, run the setup script in your terminal before launching AGY.
+After installing the plugin, run the setup script in your terminal before launching AGY. Running it with `bun` configures the statusline to run on Bun (recommended); if Bun is not installed, replace `bun` with `node`.
 
 **Windows PowerShell:**
 
 ```powershell
-node "$HOME\.gemini\config\plugins\copilot-api-statusline\scripts\install.js"
+bun "$HOME\.gemini\config\plugins\copilot-api-statusline\scripts\install.js"
 agy
 ```
 
 **macOS / Linux:**
 
 ```sh
-node "$HOME/.gemini/config/plugins/copilot-api-statusline/scripts/install.js"
+bun "$HOME/.gemini/config/plugins/copilot-api-statusline/scripts/install.js"
 agy
 ```
 
@@ -52,7 +52,7 @@ You can also validate the GitHub URL directly on AGY versions that support remot
 agy plugin validate https://github.com/caozhiyuan/copilot-api/tree/dev/plugin/agy/statusline
 ```
 
-These commands run in PowerShell, Windows Terminal, bash, or zsh provided `agy`, Git (for the fallback), and Node.js are installed.
+These commands run in PowerShell, Windows Terminal, bash, or zsh provided `agy`, Git (for the fallback), and Bun (recommended) or Node.js are installed.
 
 ## Activate
 
@@ -65,7 +65,9 @@ The plugin preserves existing custom commands and explicitly disabled statusline
 To switch to this plugin, find the installed directory with `agy plugin list --json`, then run this command from that directory.
 
 ```sh
-node ./scripts/install.js --force
+bun ./scripts/install.js --force
+# Or with Node.js:
+# node ./scripts/install.js --force
 ```
 
 Use the installer in a source checkout for local development. It registers the script path inside that checkout, which must stay in place while the command is configured.
@@ -74,7 +76,7 @@ Use the installer in a source checkout for local development. It registers the s
 
 ```text
 🤖 Gemini 4 Argon (Medium)  WORKING  SUB 2 RUN | 5 FOUND | WORKFLOW AGENTS 8
-CTX [##------------] 14.2% (149K/1.0M) | IN 2.4M | OUT 161K
+CTX [##------------] 14.2% (149K) | IN 2.4M | OUT 161K
 CACHE HIT  Last request 96.2% | Session 93.8%
 QUOTA gemini-weekly: 94%
 ```
@@ -86,7 +88,7 @@ The numbers above are illustrative.
 | `SUB N RUN` | Running subagents reported in the current AGY statusline JSON |
 | `N FOUND` | Distinct regular subagent conversations found in local metadata and transcripts, including nested agents |
 | `WORKFLOW AGENTS N` | Distinct Workflow Agent conversations found in local task logs and reports |
-| `CTX` | Main agent's native context usage; **not** an automatic compaction threshold |
+| `CTX` | Main agent's context usage reported by AGY (`used_percentage`), paired with the latest request's prompt tokens when available |
 | `IN / OUT` | Aggregated transcript usage of the main agent and discovered subagents and Workflow Agents |
 | `CACHE HIT` · `Last request` | Cache hit rate of the last main-agent model request |
 | `CACHE HIT` · `Session` | Cache hit rate across available logs for this conversation, including its subagents and Workflow Agents |
@@ -128,6 +130,7 @@ The statusline also accepts these optional environment variables:
 From a checkout of copilot-api:
 
 ```sh
+bun test plugin/agy/statusline/scripts/statusline.test.js
 node --check plugin/agy/statusline/scripts/statusline.js
 node --check plugin/agy/statusline/scripts/install.js
 node --test plugin/agy/statusline/scripts/statusline.test.js
@@ -137,7 +140,7 @@ agy plugin validate ./plugin/agy/statusline
 - **The install skill is missing**. Run `/skills reload` or restart AGY after reinstalling the plugin.
 - **`Session N/A`**. Local transcripts may be delayed or contain no input usage yet. Check the optional log path variables.
 - **Plugin fails to install from GitHub**: upgrade AGY and try the local-directory fallback, which does not depend on GitHub URL branch/subpath resolution.
-- **No footer at all**: verify that `node` works in the environment running AGY, inspect `agy plugin list --json`, and check the `statusLine` setting.
+- **No footer at all**: verify that `bun` or `node` works in the environment running AGY, inspect `agy plugin list --json`, and check the `statusLine` setting.
 - **Plugin validation fails**. Run `agy plugin validate ./plugin/agy/statusline` for details.
 
 The plugin ships with Node.js unit tests, but **live installation on each operating system and actual AGY transcript formats still need integration verification**.

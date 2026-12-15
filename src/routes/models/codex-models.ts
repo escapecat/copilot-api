@@ -6,7 +6,7 @@ import {
   getRawProviderConfig,
   listEnabledProviders,
   type ResolvedProviderConfig,
-} from "~/lib/config"
+} from "@copilot-api/runtime/config"
 import {
   resolveCodexCatalogCompatibility,
   serializeCodexModelCatalog,
@@ -14,11 +14,11 @@ import {
 import {
   getProviderAgentModels,
   isProviderAgentModelVisible,
-} from "~/lib/config/provider-management"
+} from "@copilot-api/runtime/config/provider-management"
 import { createHandlerLogger } from "~/lib/logger"
 import { stripInternalRequestHeaders } from "~/lib/http/internal-headers"
 import { resolveProviderConfig } from "~/lib/providers/provider-resolver"
-import { state } from "~/lib/state"
+import { requireCodexAuthContext } from "~/services/codex/create-responses"
 import { getSyntheticCodexModels } from "~/routes/models/codex-model-candidates"
 import type {
   CodexModel,
@@ -26,7 +26,11 @@ import type {
   CodexReasoningEffort,
   SyntheticCodexModelCandidate,
 } from "~/lib/types/codex-models"
-import { isImageOnlyModel, isRecord } from "~/routes/models/model-discovery"
+import {
+  appendMappedModels,
+  isImageOnlyModel,
+  isRecord,
+} from "~/routes/models/model-discovery"
 import fallbackCodexCatalogJson from "~/routes/models/models.json"
 import { forwardCodexModels } from "~/services/codex/get-models"
 import { createProviderProxyResponse } from "~/services/providers/provider-proxy"
@@ -54,11 +58,12 @@ const addUltraReasoningEffort = (
 
 // Codex clients sort models by the `priority` field. The group bases keep the
 // merged list ordered as: upstream catalog, codex provider aliases, copilot
-// models, opencode-go models, then models from other providers.
+// models, opencode-go models, other providers, then mapped model aliases.
 const CODEX_ALIAS_PRIORITY_BASE = 1_000
 const COPILOT_PRIORITY_BASE = 2_000
 const OPENCODE_GO_PRIORITY_BASE = 3_000
 const PROVIDER_PRIORITY_BASE = 4_000
+const MAPPED_MODEL_PRIORITY_BASE = 5_000
 
 // Bundled copy of the upstream Codex models catalog, downloaded from
 // https://github.com/openai/codex/blob/main/codex-rs/models-manager/models.json
@@ -100,7 +105,10 @@ export async function handleCodexModelsProxy(
   resolvedProviderConfig?: ResolvedProviderConfig,
 ): Promise<Response> {
   const codexProviderConfig =
-    resolvedProviderConfig ?? (await resolveProviderConfig("codex"))
+    resolvedProviderConfig
+    ?? (await resolveProviderConfig("codex", undefined, {
+      skipOAuthSession: true,
+    }))
   if (!codexProviderConfig) {
     return c.json(
       {
@@ -178,7 +186,12 @@ export async function handleMergedCodexModels(
   const upstreamModels = (
     upstreamCatalog?.models ?? FALLBACK_CODEX_MODELS
   ).filter(
-    (model) => !isImageOnlyModel("codex", model.slug, model, codexConfig),
+    (model) =>
+      // A bundled Codex entry is not evidence of Copilot availability.
+      (upstreamCatalog !== undefined
+        || options.includeCodexProviderAliases
+        || model.slug !== "gpt-6.3-astra")
+      && !isImageOnlyModel("codex", model.slug, model, codexConfig),
   )
   const template = selectTemplate(upstreamModels)
   const catalogModelsBySlug = new Map(
@@ -228,7 +241,14 @@ export async function handleMergedCodexModels(
     options.includeCodexProviderAliases ?
       visibleUpstreamModels.flatMap((model, index) => {
         const slug = `codex/${model.slug}`
-        if (seenSlugs.has(slug) || modelMappings[model.slug] === slug) return []
+        const mapped = modelMappings[model.slug]
+        const matchesMapped =
+          Array.isArray(mapped) ?
+            mapped.length === 1 && mapped[0] === slug
+          : mapped === slug
+        if (seenSlugs.has(slug) || matchesMapped) {
+          return []
+        }
         seenSlugs.add(slug)
         return [
           {
@@ -265,11 +285,43 @@ export async function handleMergedCodexModels(
       ]
     })
 
-  const models = [
+  const visibleUpstreamBySlug = new Map(
+    visibleUpstreamModels.map((model) => [model.slug, model]),
+  )
+  const codexPrefix = `${options.codexProviderName ?? "codex"}/`
+  const baseModels = [
     ...visibleUpstreamModels,
     ...codexProviderAliases,
     ...syntheticModels,
-  ].sort((a, b) => getModelPriority(a) - getModelPriority(b))
+  ]
+  const { models: mergedModels, addedIds: mappedSlugs } = appendMappedModels(
+    baseModels,
+    {
+      getId: (model) => model.slug,
+      modelMappings,
+      resolveTarget: (targetId) =>
+        (
+          options.includeCodexProviderAliases
+          && targetId.startsWith(codexPrefix)
+        ) ?
+          visibleUpstreamBySlug.get(targetId.slice(codexPrefix.length))
+        : undefined,
+      cloneModel: (target, alias, index): CodexModel => ({
+        ...target,
+        slug: alias,
+        display_name: alias,
+        visibility: "list",
+        priority: MAPPED_MODEL_PRIORITY_BASE + index,
+      }),
+    },
+  )
+  for (const slug of mappedSlugs) {
+    explicitSlugs.add(slug)
+  }
+
+  const models = [...mergedModels].sort(
+    (a, b) => getModelPriority(a) - getModelPriority(b),
+  )
 
   const response: CodexModelsResponse = {
     ...(upstreamCatalog ?? {}),
@@ -438,12 +490,17 @@ async function loadCodexCatalog(
   c: Context,
   fallback: CodexCatalogResult | null = null,
 ): Promise<CodexCatalogResult | Response | null> {
-  const accountId = state.codexAccountId
+  const auth = requireCodexAuthContext()
+  const { accountId } = auth
   // Codex appends its version after the configured catalog query parameters.
   const version = c.req.queries("client_version")?.at(-1)
 
   try {
-    const response = await forwardCodexModels(c.req.url, c.req.raw.headers)
+    const response = await forwardCodexModels(
+      c.req.url,
+      c.req.raw.headers,
+      auth,
+    )
     if (!response.ok) return response
 
     const catalog: unknown = await response.json().catch((error: unknown) => {
@@ -473,7 +530,9 @@ async function tryGetCodexCatalog(
   c: Context,
 ): Promise<CodexCatalogResult | null> {
   try {
-    const providerConfig = await resolveProviderConfig("codex")
+    const providerConfig = await resolveProviderConfig("codex", undefined, {
+      skipOAuthSession: true,
+    })
     if (!providerConfig) return null
 
     const result = await loadCodexCatalog(c)

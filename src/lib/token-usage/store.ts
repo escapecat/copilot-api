@@ -1,43 +1,22 @@
 import consola from "consola"
 
-import {
-  persistApiKeyQuotas,
-  readQuotaBuckets,
-  trackApiKeyUsageWrite,
-} from "~/lib/auth/api-key-quota-runtime"
+import { trackApiKeyUsageWrite } from "~/lib/auth/api-key-quota-runtime"
 import type {
   PersistedTokenUsageEvent,
   RequestTiming,
   TokenUsagePageInput,
   TokenUsagePeriod,
-} from "~/lib/types/token-usage"
-import {
-  clearVideoUsageJobPollRow,
-  queryDueVideoUsageJobRows,
-  readVideoUsageJob,
-  updateVideoUsageJobPollRow,
-  writeVideoUsageJobRow,
-} from "~/lib/video-settlement/db"
+  TokenUsageQuery,
+} from "@copilot-api/core/types/token-usage"
 
-import { closeUsageDatabase, getUsageDb } from "./db"
-import {
-  deleteExpiredUsageEvents,
-  writeTokenUsageEvent,
-  writeTokenUsageTiming,
-} from "./events-db"
 import {
   createEmptyDailySummary,
   createEmptyEventsPage,
   createEmptySummary,
 } from "./period"
-import {
-  queryTokenUsageDailySummary,
-  queryTokenUsageEventsPage,
-  queryTokenUsageSessionsPage,
-  queryTokenUsageSummary,
-} from "./queries"
 import { getUsageWorker, isTokenUsageStorageEnabled } from "./runtime"
-import type { UsageDatabaseOperations } from "./worker-client"
+
+export { usageDatabaseOperations } from "./operations"
 
 export {
   flushApiKeyQuotas,
@@ -82,7 +61,7 @@ export type {
   TokenUsageTotals,
   UsageTokens,
   VideoUsageJob,
-} from "~/lib/types/token-usage"
+} from "@copilot-api/core/types/token-usage"
 
 export function enqueueTokenUsageWrite(event: PersistedTokenUsageEvent): void {
   if (!isTokenUsageStorageEnabled()) return
@@ -97,13 +76,14 @@ export function enqueueTokenUsageWrite(event: PersistedTokenUsageEvent): void {
 
 export function enqueueTokenUsageTiming(timing: RequestTiming): void {
   if (!isTokenUsageStorageEnabled()) return
-  const { id, firstTokenMs, durationMs, outcome } = timing
+  const { id, firstTokenMs, durationMs, safeguardDurationMs, outcome } = timing
   void (async () => {
     try {
       await getUsageWorker().execute("writeTokenUsageTiming", {
         id,
         firstTokenMs,
         durationMs,
+        safeguardDurationMs,
         outcome,
       })
     } catch (error) {
@@ -114,27 +94,27 @@ export function enqueueTokenUsageTiming(timing: RequestTiming): void {
 
 export async function getTokenUsageSummary(
   period: TokenUsagePeriod,
-  apiKeyId?: string | null,
+  query?: TokenUsageQuery,
 ) {
   if (!isTokenUsageStorageEnabled()) return createEmptySummary(period)
   return getUsageWorker().execute(
     "getTokenUsageSummary",
     period,
     Date.now(),
-    apiKeyId,
+    query,
   )
 }
 
 export async function getTokenUsageDailySummary(
   period: TokenUsagePeriod,
-  apiKeyId?: string | null,
+  query?: TokenUsageQuery,
 ) {
   if (!isTokenUsageStorageEnabled()) return createEmptyDailySummary(period)
   return getUsageWorker().execute(
     "getTokenUsageDailySummary",
     period,
     Date.now(),
-    apiKeyId,
+    query,
   )
 }
 
@@ -152,28 +132,4 @@ export async function getTokenUsageSessionsPage(input: TokenUsagePageInput) {
     input,
     Date.now(),
   )
-}
-
-// The worker serializes these database operations. Callers use the exports above.
-export const usageDatabaseOperations: UsageDatabaseOperations = {
-  writeTokenUsageEvent,
-  writeTokenUsageTiming,
-  getTokenUsageSummary: queryTokenUsageSummary,
-  getTokenUsageDailySummary: queryTokenUsageDailySummary,
-  getTokenUsageEventsPage: queryTokenUsageEventsPage,
-  getTokenUsageSessionsPage: queryTokenUsageSessionsPage,
-  pruneTokenUsageEvents: deleteExpiredUsageEvents,
-  closeUsageDatabase,
-  flushApiKeyQuotas: persistApiKeyQuotas,
-  readQuotaBuckets,
-  getVideoUsageJob: async (provider, requestId) =>
-    readVideoUsageJob(await getUsageDb(), provider, requestId),
-  saveVideoUsageJob: async (job) =>
-    writeVideoUsageJobRow(await getUsageDb(), job),
-  getDueVideoUsageJobs: async (provider, now, limit) =>
-    queryDueVideoUsageJobRows(await getUsageDb(), provider, now, limit),
-  deferVideoUsageJob: async (job, nextPollAt) =>
-    updateVideoUsageJobPollRow(await getUsageDb(), job, nextPollAt),
-  stopPollingVideoUsageJob: async (job) =>
-    clearVideoUsageJobPollRow(await getUsageDb(), job),
 }

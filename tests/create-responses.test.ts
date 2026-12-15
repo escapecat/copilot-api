@@ -10,12 +10,16 @@ import {
   copilotWebSocketHeaders,
   prepareForCompact,
   prepareInteractionHeaders,
-} from "~/lib/providers/api-config"
-import { COMPACT_REQUEST } from "~/lib/http/compact"
-import { getConfig, invalidateConfigCache } from "~/lib/config"
-import { PATHS } from "~/lib/storage/paths"
-import { state } from "~/lib/state"
+} from "@copilot-api/runtime/providers/api-config"
+import {
+  COMPACT_AUTO_CONTINUE,
+  COMPACT_REQUEST,
+} from "@copilot-api/runtime/http/compact"
+import { getConfig, invalidateConfigCache } from "@copilot-api/runtime/config"
+import { PATHS } from "@copilot-api/runtime/storage/paths"
+import { state } from "@copilot-api/runtime/state"
 import { translateAnthropicMessagesToResponsesPayload } from "~/routes/messages/responses-translation"
+import { HTTPError } from "~/lib/http/error"
 import {
   buildResponsesWebSocketPoolKey,
   buildResponsesWebSocketPayload,
@@ -24,7 +28,11 @@ import {
   prepareResponsesWebSocketRequest,
 } from "~/services/copilot/create-responses"
 
-import { createResponsesResult } from "./fixtures/responses"
+import {
+  createResponsesResult,
+  replayedCopilotInput,
+  replayedCopilotInputWithoutState,
+} from "./fixtures/responses"
 
 const originalFetch = globalThis.fetch
 const originalOauthApp = process.env.COPILOT_API_OAUTH_APP
@@ -61,7 +69,7 @@ beforeEach(() => {
   state.macMachineId = "machine-1"
   state.vsCodeDeviceId = "device-1"
   state.vsCodeSessionId = "session-1"
-  state.vsCodeVersion = "1.144.0"
+  state.vsCodeVersion = "1.150.0"
 
   fetchMock.mockClear()
   ;(globalThis as unknown as { fetch: typeof fetch }).fetch =
@@ -238,7 +246,7 @@ describe("createResponses", () => {
   ])(
     "preserves HTTP output token replay include for unlisted models with config %j",
     async ({ models }) => {
-      getConfig().noEncryptedOutputModels = models
+      getConfig().noEncryptedOutputModels = models ? [...models] : undefined
       const payload: ResponsesPayload = {
         include: ["reasoning.encrypted_content", "output.encrypted_content"],
         input: "hello",
@@ -309,6 +317,118 @@ describe("createResponses", () => {
     expect(body).not.toHaveProperty("include")
     expect(payload.include).toEqual(["output.encrypted_content"])
   })
+
+  const rejectedInputItemResponse = (message: string) =>
+    new Response(JSON.stringify({ error: { message, code: "" } }), {
+      headers: { "content-type": "application/json" },
+      status: 400,
+    })
+
+  test.each([
+    "input item ID does not belong to this connection",
+    "input item does not belong to this connection",
+  ])(
+    "retries explicit HTTP compaction without Copilot input item state after %p",
+    async (message) => {
+      fetchMock.mockImplementationOnce(() =>
+        Promise.resolve(rejectedInputItemResponse(message)),
+      )
+      const trigger = { type: "compaction_trigger" }
+      const input = [...replayedCopilotInput, trigger]
+      const payload: ResponsesPayload = {
+        input: structuredClone(input),
+        model: "gpt-test",
+      }
+
+      const result = await createResponses(payload, {
+        initiator: "user",
+        requestId: "request-rejected-items",
+        vision: false,
+      })
+
+      expect(result).toEqual(createResponsesResult("gpt-test"))
+      const bodies = fetchMock.mock.calls.map(
+        ([, init]) => JSON.parse(init?.body as string) as ResponsesPayload,
+      )
+      expect(bodies.map((body) => body.input)).toEqual([
+        input,
+        [...replayedCopilotInputWithoutState, trigger],
+      ])
+      expect(payload.input).toEqual(input)
+    },
+  )
+
+  test.each([
+    { compactType: undefined, attempts: 1 },
+    { compactType: COMPACT_AUTO_CONTINUE, attempts: 1 },
+    { compactType: COMPACT_REQUEST, attempts: 2 },
+  ])(
+    "retries rejected history only for an explicit compact request %j",
+    async ({ compactType, attempts }) => {
+      const message = "input item ID does not belong to this connection"
+      for (let i = 0; i < attempts; i++) {
+        fetchMock.mockImplementationOnce(() =>
+          Promise.resolve(rejectedInputItemResponse(message)),
+        )
+      }
+      const error: unknown = await createResponses(
+        {
+          input: structuredClone(replayedCopilotInput),
+          model: "gpt-test",
+          context_management: [{ type: "compaction", compact_threshold: 1000 }],
+        },
+        {
+          compactType,
+          initiator: "user",
+          requestId: "replayed",
+          vision: false,
+        },
+      ).catch((caught: unknown) => caught)
+      expect(fetchMock).toHaveBeenCalledTimes(attempts)
+      expect(error).toBeInstanceOf(HTTPError)
+      expect(await (error as HTTPError).response.json()).toEqual({
+        error: { message, code: "" },
+      })
+    },
+  )
+
+  test.each([
+    {
+      input: "hello",
+      body: JSON.stringify({
+        error: {
+          message: "input item ID does not belong to this connection",
+          code: "",
+        },
+      }),
+    },
+    {
+      input: replayedCopilotInput,
+      body: JSON.stringify({ error: { message: "Invalid input", code: "" } }),
+    },
+    { input: replayedCopilotInput, body: "Bad Request" },
+  ])(
+    "forwards HTTP 400 errors that removing item state cannot fix: %p",
+    async ({ input, body }) => {
+      fetchMock.mockImplementationOnce(() =>
+        Promise.resolve(new Response(body, { status: 400 })),
+      )
+
+      const error: unknown = await createResponses(
+        { input: structuredClone(input), model: "gpt-test" },
+        {
+          initiator: "user",
+          requestId: "request-other-error",
+          compactType: COMPACT_REQUEST,
+          vision: false,
+        },
+      ).catch((caught: unknown) => caught)
+
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      expect(error).toBeInstanceOf(HTTPError)
+      expect(await (error as HTTPError).response.text()).toBe(body)
+    },
+  )
 
   test("sets subagent interaction headers for HTTP responses requests", async () => {
     const payload: ResponsesPayload = {
@@ -442,8 +562,8 @@ describe("createResponses", () => {
       "Copilot-Integration-Id": "vscode-chat",
       "Copilot-Vision-Request": "true",
       "Editor-Device-Id": "device-1",
-      "Editor-Plugin-Version": "copilot-chat/0.72.0",
-      "Editor-Version": "vscode/1.144.0",
+      "Editor-Plugin-Version": "copilot-chat/0.78.0",
+      "Editor-Version": "vscode/1.150.0",
       "OpenAI-Intent": "conversation-agent",
       "VScode-SessionId": "session-1",
       "VScode-MachineId": "machine-1",
@@ -532,14 +652,26 @@ describe("createResponses", () => {
     )
 
     expect(request.payload.initiator).toBe("agent")
-    expect(request.headers).toMatchObject({
+    expect(request.headers).toEqual({
       Authorization: "Bearer test-token",
+      "User-Agent": "opencode/latest/2.5.1/cli",
       "Openai-Intent": "conversation-edits",
+      "X-GitHub-Api-Version": "2026-08-01",
+      "X-Interaction-Type": "conversation-compaction",
+      "X-Interaction-Id": "interaction-1",
+      "x-opencode-session-id": "interaction-1",
+      "x-session-affinity": "interaction-1",
+      "X-Session-Id": "interaction-1",
+      "x-opencode-session": "interaction-1",
+      "x-opencode-project": "global",
+      "x-opencode-client": "cli",
     })
-    expect(request.headers["User-Agent"]).toStartWith("opencode/")
     expect(request.headers["x-initiator"]).toBeUndefined()
+    expect(request.headers["Content-Type"]).toBeUndefined()
     expect(request.headers["X-Request-Id"]).toBeUndefined()
     expect(request.headers["x-interaction-id"]).toBeUndefined()
+    expect(request.headers["x-parent-session-id"]).toBeUndefined()
+    expect(request.headers["x-opencode-parent-session-id"]).toBeUndefined()
   })
 
   test("websocket pool key separates model request and subagent context", () => {

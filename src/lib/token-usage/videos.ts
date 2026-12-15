@@ -1,9 +1,11 @@
-import type { ResolvedProviderConfig } from "~/lib/config"
+import type { ResolvedProviderConfig } from "@copilot-api/runtime/config"
+import { getRequestOAuthSessionAccount } from "~/lib/auth/oauth-session-account"
 import { requestContext } from "~/lib/http/request-context"
+import { getProviderUpstreamCredential } from "@copilot-api/runtime/providers/upstream-credential"
 
 import { recordTokenUsageEvent, resolveTokenUsageSessionId } from "./index"
 import { xaiUsdTicksToCost } from "./pricing"
-import type { VideoUsageJob } from "~/lib/types/token-usage"
+import type { VideoUsageJob } from "@copilot-api/core/types/token-usage"
 import {
   saveVideoUsageJob,
   stopPollingVideoUsageJob,
@@ -57,15 +59,24 @@ export async function recordVideoResultUsage(
     if (
       typeof result.request_id === "string"
       && result.request_id.trim()
-      && context?.apiKey
+      && context
     ) {
+      const accountId = options.providerConfig.oauthAccountId
+      const sessionAccount =
+        accountId ? await getRequestOAuthSessionAccount("xai") : undefined
       await saveVideoUsageJob({
         provider_name: options.providerConfig.name,
         request_id: result.request_id,
-        api_key_id: context.apiKey.id,
-        api_key_name: context.apiKey.name ?? null,
+        api_key_id: context.apiKey?.id ?? "",
+        api_key_name: context.apiKey?.name ?? null,
+        upstream_credential:
+          context.upstreamCredentials?.get(options.providerConfig.name)
+          ?? getProviderUpstreamCredential(options.providerConfig),
+        oauth_account_id:
+          sessionAccount === accountId ? sessionAccount : undefined,
         model: options.defaultModel,
         trace_id: context.traceId,
+        root_session_id: context.rootSessionId?.trim() || null,
         session_id: resolveTokenUsageSessionId(undefined),
       })
     }
@@ -88,10 +99,11 @@ export async function recordVideoResultUsage(
 
   recordTokenUsageEvent({
     apiKey:
-      job ?
+      job?.api_key_id ?
         { id: job.api_key_id, name: job.api_key_name ?? undefined }
       : undefined,
     source: "provider",
+    upstreamCredential: job?.upstream_credential ?? null,
     providerName: options.providerConfig.name,
     endpoint: "videos_generations",
     model:
@@ -101,6 +113,7 @@ export async function recordVideoResultUsage(
     cost,
     upstreamRequestId: options.requestId,
     traceId: job?.trace_id,
+    rootSessionId: job ? (job.root_session_id ?? null) : undefined,
     sessionId: job?.session_id,
   })
 }
